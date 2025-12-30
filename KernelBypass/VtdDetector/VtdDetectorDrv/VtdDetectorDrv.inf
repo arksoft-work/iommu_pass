@@ -1,0 +1,57 @@
+;
+; VtdDetectorDrv.inf - Driver installation file for VtdDetector kernel driver
+;
+; VT-d Detection Driver for Security Research
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderString%
+DriverVer   = 12/26/2025,1.0.0.1
+CatalogFile = VtdDetectorDrv.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+VtdDetectorDrv.sys = 1,,
+
+;*****************************************
+; Install Section
+;*****************************************
+
+[DefaultInstall.NTamd64]
+CopyFiles = VtdDetectorDrv.CopyFiles
+
+[DefaultInstall.NTamd64.Services]
+AddService = VtdDetector,0x00000002,VtdDetector.Service
+
+[VtdDetectorDrv.CopyFiles]
+VtdDetectorDrv.sys
+
+;*****************************************
+; Service Section
+;*****************************************
+
+[VtdDetector.Service]
+DisplayName    = %ServiceDescription%
+Description    = %ServiceDescription%
+ServiceBinary  = %13%\VtdDetectorDrv.sys
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 3               ; SERVICE_DEMAND_START
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+
+;*****************************************
+; Strings Section
+;*****************************************
+
+[Strings]
+ProviderString      = "Security Research"
+DiskName            = "VtdDetector Driver Installation Disk"
+ServiceDescription  = "VT-d Detection Driver for Security Research"
