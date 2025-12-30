@@ -1,0 +1,256 @@
+================================================================================
+TheirCapture.pcapng - PACKET-BY-PACKET ANALYSIS
+DMA Memory Read Tool Protocol Documentation
+================================================================================
+
+Analysis Date: 2025-12-29
+Total Packets: 938,100
+USB Device: FTDI FT601 SuperSpeed-FIFO Bridge (VID 0x0403, PID 0x601F)
+
+================================================================================
+EXECUTIVE SUMMARY
+================================================================================
+
+This capture shows a DMA memory READ tool that:
+1. Initializes the FPGA over USB
+2. Scans physical memory using scatter-gather DMA reads
+3. Locates ACPI tables (RSDT, FACP, IVRS)
+4. Does NOT perform any significant memory WRITE operations
+
+IMPORTANT FINDING: This tool is a MEMORY SCANNER, not an IOMMU bypass tool.
+The writes observed (only 25 total across all write command types) are
+capability tests during initialization, NOT IOMMU modification operations.
+
+================================================================================
+PHASE 1: FPGA INITIALIZATION (Frames 27-38)
+================================================================================
+
+Frame 27 - VERSION_READ Command
+  Endpoint: 0x01 (OUT)
+  Raw Data: 61 76 00 00 82 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  Command:  0x61 0x76 = "av" (ASCII)
+  Purpose:  Request FPGA firmware version
+  Flags:    0x82 = Read operation
+
+Frame 29 - CONFIG_READ Command
+  Endpoint: 0x01 (OUT)
+  Raw Data: 62 76 00 00 82 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  Command:  0x62 0x76 = "bv" (ASCII)
+  Purpose:  Request FPGA configuration
+  Flags:    0x82 = Read operation
+
+Frame 33 - FPGA_INIT Magic Pattern
+  Endpoint: 0x02 (OUT)
+  Raw Data: 66 66 55 55 66 66 55 55 66 66 55 55 66 66 55 55
+            00 00 00 00 00 08 13 77 00 00 00 00 01 00 03 77
+  Magic:    0x66665555 (repeated 4x)
+  Purpose:  Initialize FPGA with handshake pattern
+  Marker:   0x77 = TLP marker
+
+Frame 38 - FPGA Response
+  Endpoint: 0x82 (IN)
+  Raw Data: 66 66 55 55 66 66 55 55 66 66 55 55 66 66 55 55
+            66 66 55 55 f3 ff ff ef 00 08 04 0d ff ff ff ff
+  Magic:    0x66665555 (repeated 5x in response)
+  Status:   0xF3FFFFEF = FPGA ready
+  Info:     0x00 0x08 0x04 0x0D
+            - FPGA ID: 0x08
+            - Version: 4.13
+
+================================================================================
+PHASE 2: CAPABILITY TESTING (Frames 36-92)
+================================================================================
+
+The tool tests all supported DMA operations. Each command type is tested
+exactly 5 times throughout the capture (init + 4 periodic retests):
+
+Read Commands (test addresses 0x1000, 0x20000):
+  Frame 36:  63 76 = MEM_READ_SETUP       (address 0x1000)
+  Frame 42:  64 76 = MEM_READ_SCATTER_32  (address 0x20000)
+  Frame 48:  65 76 = MEM_READ_SCATTER_64  (address 0x20000)
+
+Write Commands (test address 0x20000):
+  Frame 54:  66 76 = MEM_WRITE_SETUP      (address 0x20000)
+  Frame 62:  67 76 = MEM_WRITE_SCATTER_32 (address 0x20000)
+  Frame 68:  68 76 = MEM_WRITE_SCATTER_64 (address 0x20000)
+
+PCIe TLP Commands (test addresses 0x10000, 0x20000):
+  Frame 74:  69 76 = TLP_CFG_READ         (address 0x20000)
+  Frame 80:  6a 76 = TLP_CFG_WRITE        (address 0x10000)
+  Frame 86:  6b 76 = TLP_MEM_READ         (address 0x10000)
+  Frame 92:  6c 76 = TLP_MEM_WRITE        (address 0x10000)
+
+Extended Commands:
+  Frame 94+: 6d 76 = Extended scatter-gather operations
+
+COMMAND COUNTS (Total capture):
+  MEM_READ_SETUP (63 76):       5
+  MEM_READ_SCATTER_32 (64 76):  5
+  MEM_READ_SCATTER_64 (65 76):  5
+  MEM_WRITE_SETUP (66 76):      5
+  MEM_WRITE_SCATTER_32 (67 76): 5
+  MEM_WRITE_SCATTER_64 (68 76): 5
+  TLP_CFG_READ (69 76):         5
+  TLP_CFG_WRITE (6a 76):        5
+  TLP_MEM_READ (6b 76):         5
+  TLP_MEM_WRITE (6c 76):        5
+
+NOTE: All write commands are CAPABILITY TESTS with test address 0x20000 or
+0x1800. These are NOT IOMMU bypass writes.
+
+================================================================================
+PHASE 3: BULK MEMORY SCANNING (Frames 137 - 930000)
+================================================================================
+
+The main scanning uses scatter-gather TLP commands with the 0x77 marker.
+
+Scatter-Gather Command Format (endpoint 0x02 OUT):
+  Bytes 0-5:   Header
+  Byte 6-7:    00 00 77  (TLP marker)
+  Byte 8-11:   03 00 XX ff (sequence, flags)
+  Byte 12-15:  Address low
+  Byte 16-17:  Address high + flags
+  ...repeat for multiple addresses...
+  Final:       cc dd ee ff 00 00 02 77 (end marker)
+
+Response Format (endpoint 0x82 IN, 5172 bytes):
+  Bytes 0-19:  66 66 55 55 (x5) f2 ff ff ef cc dd ee ff
+  Bytes 20+:   TLP read data with markers
+
+TLP Response Entry Format (within 5172 byte response):
+  08 00 XX e0  = TLP header (status, type)
+  4a 00 00 20  = Address info (little endian)
+  00 00 0X XX  = Page offset
+  03 00 YY 00  = Sequence number
+  [128 bytes]  = Memory data
+
+  XX = Address high byte
+  YY = Sequence marker
+
+MEMORY REGIONS SCANNED:
+  - 0x00001000-0x00002000: Low memory / IVT
+  - 0x00010000-0x00090000: Extended BIOS data
+  - 0x000B0000-0x00100000: Video BIOS / EBDA
+  - 0x00B60000-0x00EF0000: ACPI table search area (highest access)
+  - 0x20000000: Extended memory region
+
+SCANNING STRATEGY:
+  - Uses scatter-gather to read 32 x 128 bytes = 4096 bytes per operation
+  - Marker 0x77 used for TLP command/response correlation
+  - Searches for ACPI table signatures in memory
+
+================================================================================
+PHASE 4: ACPI TABLE DISCOVERY (Frames 831859 - 938042)
+================================================================================
+
+The tool finds and parses ACPI tables by searching for signatures:
+
+1. FACP (Fixed ACPI Description Table)
+   - Found at Frame 831859
+   - Signature: 46 41 43 50 ("FACP")
+   - OEM: AMD
+   - Multiple accesses (13 total) to extract FACS/DSDT pointers
+
+2. RSDT (Root System Description Table)
+   - Found at Frame 923043
+   - Signature: 52 53 44 54 ("RSDT")
+   - Contains pointers to all other ACPI tables
+
+3. IVRS (AMD IOMMU Configuration Table)
+   - First detection at Frame 931990
+   - Signature: 49 56 52 53 ("IVRS")
+   - Full parse at Frame 932044 and 932074
+
+   IVRS Content Extracted:
+   Header:
+     Signature: "IVRS"
+     Length: 48 bytes
+     Revision: 2
+     OEM ID: "AMD   "
+     OEM Table ID: "AMDIOMMU"
+
+   This confirms the target system has AMD IOMMU (AMD-Vi)
+
+================================================================================
+PHASE 5: NO BYPASS OPERATIONS DETECTED
+================================================================================
+
+CRITICAL FINDING: After analyzing all 938,100 packets, there are NO memory
+write operations targeting IOMMU registers or ACPI tables.
+
+Write Operation Summary:
+  - Total write commands: 25 (5 each of 5 types)
+  - All writes target test addresses: 0x20000, 0x1800
+  - These are capability verification writes, NOT bypass attempts
+
+What the tool DOES:
+  1. Read physical memory via DMA
+  2. Search for ACPI tables (RSDP, RSDT, FACP, IVRS)
+  3. Parse IVRS to identify IOMMU presence
+  4. Display/report IOMMU configuration
+
+What the tool DOES NOT do:
+  1. Write to IOMMU Control Register (0xFEB80018)
+  2. Modify Device Table Entries
+  3. Change Exclusion Range Registers
+  4. Modify IVRS table content
+  5. Disable IOMMU protection
+
+================================================================================
+COMMAND BYTE REFERENCE
+================================================================================
+
+All commands follow format: [CMD] [0x76] [FLAGS] [FLAGS] [82/01] ...
+
+Initialization:
+  61 76 = VERSION_READ   (a + v)
+  62 76 = CONFIG_READ    (b + v)
+
+Memory Operations:
+  63 76 = MEM_READ_SETUP        (c + v)
+  64 76 = MEM_READ_SCATTER_32   (d + v)
+  65 76 = MEM_READ_SCATTER_64   (e + v)
+  66 76 = MEM_WRITE_SETUP       (f + v)
+  67 76 = MEM_WRITE_SCATTER_32  (g + v)
+  68 76 = MEM_WRITE_SCATTER_64  (h + v)
+
+PCIe TLP Operations:
+  69 76 = TLP_CFG_READ   (i + v)
+  6a 76 = TLP_CFG_WRITE  (j + v)
+  6b 76 = TLP_MEM_READ   (k + v)
+  6c 76 = TLP_MEM_WRITE  (l + v)
+
+Extended:
+  6d 76 = Extended scatter-gather
+  74 76 = TLP read with address (used in bulk scanning)
+
+Markers:
+  66 66 55 55 = FPGA magic pattern
+  00 00 77    = TLP command marker
+  cc dd ee ff = End marker
+  f2 ff ff ef = Response status (OK)
+  f3 ff ff ef = Init response status (OK)
+
+================================================================================
+CONCLUSIONS FOR SECURITY EVALUATION
+================================================================================
+
+1. This tool is a DMA MEMORY READER, not an IOMMU bypass tool.
+
+2. The IVRS table is READ but not MODIFIED.
+
+3. No writes to IOMMU MMIO registers (typically at 0xFEB80000).
+
+4. The 25 write operations are all capability tests to safe addresses.
+
+5. If DMA reads fail with this tool but succeed elsewhere, the issue is
+   NOT related to IOMMU bypass - it's a protocol/communication issue.
+
+6. For our DmaSimulator to work, we need to:
+   - Use correct command bytes (61 76, 62 76, etc.)
+   - Not use XOR encoding
+   - Implement scatter-gather TLP format correctly
+
+================================================================================
+END OF PACKET-BY-PACKET ANALYSIS
+================================================================================
