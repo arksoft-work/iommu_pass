@@ -1,0 +1,142 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!--
+    Real PC Proxifier Configuration (REPLAY MODE - DMA Machine)
+
+    PURPOSE: Uses saved VT-d responses from Cloud PC recording
+
+    SETUP INSTRUCTIONS:
+    1. Disable VT-d in BIOS (required for DMA to work)
+    2. Connect DMA hardware (FPGA board)
+    3. Import this file into Proxifier on Real PC
+    4. Run Proxifier as Administrator
+    5. Play game - gets pre-recorded responses from VPS!
+
+    IMPORTANT:
+    - Cloud PC must record responses first (see cloud_pc.ppx)
+    - No live anti-cheat connection - uses saved responses!
+    - Can play forever without Cloud PC after recording
+
+    VPS Configuration:
+    - Server: 1.13.161.62
+    - Port: 8889 (REPLAY mode)
+    - Username: 1
+    - Password: 1
+-->
+<ProxifierProfile version="102" platform="Windows" product_id="0" product_minver="400">
+	<Options>
+		<Resolve>
+			<AutoModeDetection enabled="true" />
+			<ViaProxy enabled="false" />
+			<BlockNonATypes enabled="false" />
+			<ExclusionList OnlyFromListMode="false">%ComputerName%; localhost; *.local</ExclusionList>
+			<DnsUdpMode>0</DnsUdpMode>
+		</Resolve>
+		<Encryption mode="disabled" />
+		<ConnectionLoopDetection enabled="true" resolve="true" />
+		<Udp mode="mode_bypass" />
+		<LeakPreventionMode enabled="false" />
+		<ProcessOtherUsers enabled="false" />
+		<ProcessServices enabled="false" />
+		<HandleDirectConnections enabled="false" />
+		<HttpProxiesSupport enabled="false" />
+	</Options>
+	<ProxyList>
+		<Proxy id="100" type="SOCKS5">
+			<Authentication enabled="true">
+				<Password>1</Password>
+				<Username>1</Username>
+			</Authentication>
+			<Options>48</Options>
+			<Port>8889</Port>
+			<!-- VPS IP: 1.13.161.62 -->
+			<Address>1.13.161.62</Address>
+		</Proxy>
+	</ProxyList>
+	<ChainList />
+	<RuleList>
+		<Rule enabled="false">
+			<Action type="Direct" />
+			<Targets>localhost; 127.0.0.1; %ComputerName%; ::1</Targets>
+			<Name>Localhost</Name>
+		</Rule>
+		<Rule enabled="true">
+			<Action type="Proxy">100</Action>
+			<Targets>202.38.64.10</Targets>
+			<Name>代理验证域名</Name>
+		</Rule>
+		<!-- Block anti-cheat updates (port 80) - Prevents new VT-d checks -->
+		<Rule enabled="true">
+			<Action type="Block" />
+			<Ports>80</Ports>
+			<Targets>down.anticheatexpert.com</Targets>
+			<Applications>valorant-win64-shipping.exe; deltaforceclient.exe; deltaforceclient-win64-shipping.exe;wgprojectm.exe</Applications>
+			<Name>Block DOWN80</Name>
+		</Rule>
+		<!-- Allow existing anti-cheat HTTPS -->
+		<Rule enabled="true">
+			<Action type="Direct" />
+			<Ports>443</Ports>
+			<Targets>down.anticheatexpert.com</Targets>
+			<Applications>valorant-win64-shipping.exe; deltaforceclient.exe; deltaforceclient-win64-shipping.exe;wgprojectm.exe</Applications>
+			<Name>直连 DOWN443</Name>
+		</Rule>
+		<!-- Game server direct connection (low latency) -->
+		<Rule enabled="true">
+			<Action type="Direct" />
+			<Ports>65010</Ports>
+			<Applications>valorant-win64-shipping.exe; deltaforceclient.exe; deltaforceclient-win64-shipping.exe;wgprojectm.exe</Applications>
+			<Name>代理lobby-prod</Name>
+		</Rule>
+		<!-- Anti-cheat channel 2 - direct -->
+		<Rule enabled="true">
+			<Action type="Direct" />
+			<Targets>cschannel2.anticheatexpert.com</Targets>
+			<Applications>valorant-win64-shipping.exe; deltaforceclient.exe; deltaforceclient-win64-shipping.exe;wgprojectm.exe</Applications>
+			<Name>直连cschannel2</Name>
+		</Rule>
+		<!-- ⚠️ CRITICAL: Anti-cheat control channel (port 10012) - VT-d queries routed through cloud PC -->
+		<Rule enabled="true">
+			<Action type="Proxy">100</Action>
+			<Ports>10012</Ports>
+			<Applications>valorant-win64-shipping.exe; deltaforceclient.exe; deltaforceclient-win64-shipping.exe;wgprojectm.exe</Applications>
+			<Name>代理cschannel</Name>
+		</Rule>
+		<!-- Direct game updates -->
+		<Rule enabled="true">
+			<Action type="Direct" />
+			<Targets>*.*.qq.com;*.*.cdntips.net;*.tcdnos.com</Targets>
+			<Name>直连更新域名</Name>
+		</Rule>
+		<!-- Direct platform connections -->
+		<Rule enabled="true">
+			<Action type="Direct" />
+			<Targets>*.wegame.com.cn;*.steam.*;avatars.steamstatic.com</Targets>
+			<Name>直连平台域名</Name>
+		</Rule>
+		<!-- Direct misc connections -->
+		<Rule enabled="true">
+			<Action type="Direct" />
+			<Targets>www.microsoft.com;game.gtimg.cn;*.*.*.tencent-cloud.com;*.symcd.com</Targets>
+			<Name>无用域名直连</Name>
+		</Rule>
+		<!-- Block generic 80/443 to prevent re-verification -->
+		<Rule enabled="true">
+			<Action type="Block" />
+			<Ports>80;443</Ports>
+			<Applications>valorant-win64-shipping.exe; deltaforceclient.exe; deltaforceclient-win64-shipping.exe;wgprojectm.exe</Applications>
+			<Name>Block443:80IP</Name>
+		</Rule>
+		<!-- Debug rule (disabled by default) -->
+		<Rule enabled="false">
+			<Action type="Proxy">100</Action>
+			<Ports>443;80;10012</Ports>
+			<Applications>valorant-win64-shipping.exe; deltaforceclient.exe; deltaforceclient-win64-shipping.exe;wgprojectm.exe</Applications>
+			<Name>调试规则使用</Name>
+		</Rule>
+		<!-- Default: Direct connection for everything else -->
+		<Rule enabled="true">
+			<Action type="Direct" />
+			<Name>Default</Name>
+		</Rule>
+	</RuleList>
+</ProxifierProfile>
