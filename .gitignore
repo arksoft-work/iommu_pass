@@ -1,0 +1,101 @@
+# Build outputs
+bin/
+obj/
+out/
+Build/
+x64/
+x86/
+ARM/
+ARM64/
+
+# Visual Studio
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.ncb
+*.opensdf
+*.sdf
+*.cachefile
+*.VC.db
+*.VC.VC.opendb
+ipch/
+
+# Compiled binaries
+*.exe
+*.dll
+*.lib
+*.pdb
+*.obj
+*.o
+*.a
+*.so
+*.dylib
+*.exp
+*.ilk
+*.iobj
+*.ipdb
+*.hex
+
+# Debug files
+*.dmp
+*.stackdump
+
+# Log files
+*.log
+replay.log
+
+# Data files (large captures)
+*.pcapng
+*.pcap
+*.bin
+data.bin
+
+# Driver files
+*.sys
+*.cat
+*.inf.bak
+
+# NuGet
+packages/
+*.nupkg
+.nuget/
+
+# Rider/ReSharper
+.idea/
+*.DotSettings.user
+_ReSharper*/
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.Python
+venv/
+.venv/
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Temporary files
+*.tmp
+*.temp
+*.bak
+*.swp
+*~
+
+# Archives
+*.zip
+*.7z
+*.rar
+*.tar
+*.gz
