@@ -1,0 +1,13 @@
+#pragma once
+
+#define IDS_APP_TITLE 103
+#define IDI_APP_ICON 102
+
+#define IDD_MAIN 101
+
+#define IDC_DEVICES 1001
+#define IDC_GENERATE 1002
+#define IDC_OUTPUT 1003
+#define IDC_NOTE 1004
+#define IDC_CHECK_PROTECTION 1005
+

@@ -1,0 +1,6 @@
+{
+  "name": "DMA Board",
+  "bus": 3,
+  "device": 0,
+  "function": 0
+}
