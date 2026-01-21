@@ -15,10 +15,17 @@
 #include <cstring>
 
 //-----------------------------------------------------------------------------
+// Version
+//-----------------------------------------------------------------------------
+
+static const char* APP_VERSION = "1.0.0.0";
+
+//-----------------------------------------------------------------------------
 // Command Line Parsing
 //-----------------------------------------------------------------------------
 
 void PrintUsage(const char* progName) {
+    printf("DMAReaper v%s\n\n", APP_VERSION);
     printf("Usage: %s [options]\n", progName);
     printf("\n");
     printf("Options:\n");
@@ -74,6 +81,9 @@ uint64_t ParseAddress(const char* str) {
 }
 
 int main(int argc, char* argv[]) {
+    printf("DMAReaper v%s\n", APP_VERSION);
+    printf("============================================================\n\n");
+
     DMAReaper::Config config;
     const char* device = "fpga";
     const char* remote = nullptr;

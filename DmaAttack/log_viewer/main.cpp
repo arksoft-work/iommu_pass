@@ -23,7 +23,8 @@
 #define IDC_EDIT_FILE    1002
 #define IDC_EDIT_LOG     1003
 
-static const wchar_t* APP_TITLE = L"日志查看器";
+static const wchar_t* APP_VERSION = L"1.0.0.0";
+static const wchar_t* APP_TITLE = L"日志查看器 v1.0.0.0";
 static const wchar_t* CLASS_NAME = L"LogViewerClass";
 
 //-----------------------------------------------------------------------------

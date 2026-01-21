@@ -51,7 +51,8 @@
 #define OP_START_FAILED     4
 #define OP_DIAGNOSE_DONE    5
 
-static const wchar_t* APP_TITLE = L"HDC - 副机";
+static const wchar_t* APP_VERSION = L"1.0.0.1";
+static const wchar_t* APP_TITLE = L"HDC - 副机 v1.0.0.1";
 static const wchar_t* CLASS_NAME = L"DMAReaperClass";
 
 //-----------------------------------------------------------------------------
@@ -333,7 +334,7 @@ static void DetectWorkerThread() {
     DMAReaper::Config config;
     config.verbose = true;
     config.cpuType = DMAReaper::CpuType::AMD;
-    config.ramSizeGB = g_deviceConfig.ramSizeGB > 0 ? g_deviceConfig.ramSizeGB : 64;
+    config.ramSizeGB = g_deviceConfig.ramSizeGB;
     reaper.SetConfig(config);
     reaper.SetLogCallback(OnLogMessage, nullptr);
 
@@ -418,7 +419,7 @@ static void StartWorkerThread() {
     DMAReaper::Config config;
     config.verbose = true;
     config.cpuType = DMAReaper::CpuType::AMD;
-    config.ramSizeGB = g_deviceConfig.ramSizeGB > 0 ? g_deviceConfig.ramSizeGB : 64;
+    config.ramSizeGB = g_deviceConfig.ramSizeGB;
     reaper.SetConfig(config);
     reaper.SetLogCallback(OnLogMessage, nullptr);
 
@@ -480,7 +481,7 @@ static void DiagnoseWorkerThread() {
     DMAReaper::Config config;
     config.verbose = true;
     config.cpuType = DMAReaper::CpuType::AMD;
-    config.ramSizeGB = g_deviceConfig.ramSizeGB > 0 ? g_deviceConfig.ramSizeGB : 64;
+    config.ramSizeGB = g_deviceConfig.ramSizeGB;
     reaper.SetConfig(config);
     reaper.SetLogCallback(OnLogMessage, nullptr);
 
@@ -563,6 +564,10 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                     } else if (g_deviceConfig.cpuType == CpuType::Intel) {
                         MessageBoxW(hWnd, L"错误: 只支持AMD CPU!\n\n检测到Intel CPU，请使用amd+intel版本。", L"HDC - 副机", MB_OK | MB_ICONERROR);
                         SetWindowTextW(g_hEditLog, L"错误: 只支持AMD CPU\r\n\r\n检测到Intel CPU，请使用amd+intel版本。\r\n");
+                    } else if (g_deviceConfig.ramSizeGB == 0) {
+                        MessageBoxW(hWnd, L"错误: 内存大小无效!\n\n请使用最新版本的主机软件重新生成配置文件。", L"HDC - 副机", MB_OK | MB_ICONERROR);
+                        SetWindowTextW(g_hEditLog, L"错误: 内存大小无效\r\n\r\n请使用最新版本的主机软件重新生成配置文件。\r\n");
+                        g_deviceConfig.valid = false;  // Mark as invalid
                     } else {
                         std::wostringstream ss;
                         ss << L"文件已加载\r\n";
@@ -699,14 +704,14 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         SetWindowPos(g_hEditFile, nullptr, margin, margin, w - margin*3 - btnW, editH, SWP_NOZORDER);
         SetWindowPos(g_hBtnSelect, nullptr, w - margin - btnW, margin, btnW, btnH, SWP_NOZORDER);
 
-        // Button row (3 buttons: 检测可行性, 开始操作, 诊断)
+        // Button row (2 buttons: 检测可行性, 开始操作) - 诊断 is hidden
         int startY = margin + editH + margin;
         int btnSpacing = 10;
         int btnAreaWidth = w - margin*2;
-        int singleBtnW = (btnAreaWidth - btnSpacing*2) / 3;
+        int singleBtnW = (btnAreaWidth - btnSpacing) / 2;
         SetWindowPos(g_hBtnDetect, nullptr, margin, startY, singleBtnW, btnH, SWP_NOZORDER);
         SetWindowPos(g_hBtnStart, nullptr, margin + singleBtnW + btnSpacing, startY, singleBtnW, btnH, SWP_NOZORDER);
-        SetWindowPos(g_hBtnDiagnose, nullptr, margin + (singleBtnW + btnSpacing)*2, startY, singleBtnW, btnH, SWP_NOZORDER);
+        // g_hBtnDiagnose is hidden, no need to position
 
         // Log edit box
         int logY = startY + btnH + margin;
@@ -791,10 +796,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     );
     SendMessage(g_hBtnStart, WM_SETFONT, (WPARAM)g_hFont, TRUE);
 
-    // 诊断 button (initially disabled)
+    // 诊断 button (DISABLED - hidden for now)
     g_hBtnDiagnose = CreateWindow(
         L"BUTTON", L"诊断",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_DISABLED,
+        WS_CHILD | BS_PUSHBUTTON | WS_DISABLED,  // Removed WS_VISIBLE
         0, 0, 0, 0, g_hWnd, (HMENU)IDC_BTN_DIAGNOSE, hInstance, nullptr
     );
     SendMessage(g_hBtnDiagnose, WM_SETFONT, (WPARAM)g_hFont, TRUE);

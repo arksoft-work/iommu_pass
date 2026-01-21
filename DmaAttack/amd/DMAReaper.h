@@ -302,7 +302,8 @@ public:
     // Diagnostic result structure
     struct DiagnosticResult {
         bool success = false;           // Scan completed successfully
-        bool targetIsPassthrough = false; // Target device has full memory access (passthrough/no restriction)
+        bool targetIsPassthrough = false; // Target device has full memory access (passthrough or full page table access)
+        bool hasFullRamAccess = false;   // Page tables allow full RAM access
     };
 
     // Diagnostic mode - read-only, no modifications
@@ -344,6 +345,7 @@ private:
     bool ReadDeviceTableEntry(uint64_t deviceTableBase, uint16_t deviceId, AMD_DEVICE_TABLE_ENTRY& dte);
     bool WriteDeviceTableEntry(uint64_t deviceTableBase, uint16_t deviceId, const AMD_DEVICE_TABLE_ENTRY& dte);
     bool AnalyzePageTableRanges(uint64_t pageTableRoot, int pagingMode);
+    bool CheckFullRamAccess(uint64_t pageTableRoot, int pagingMode);  // Returns true if page tables allow full RAM access
 
 private:
     HANDLE m_hLC = nullptr;

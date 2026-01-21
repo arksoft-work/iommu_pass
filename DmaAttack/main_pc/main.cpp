@@ -17,6 +17,13 @@
 namespace {
 
 //-----------------------------------------------------------------------------
+// Version
+//-----------------------------------------------------------------------------
+
+static const wchar_t* APP_VERSION = L"1.0.0.1";
+static const wchar_t* APP_TITLE = L"HDC - 主机 v1.0.0.1";
+
+//-----------------------------------------------------------------------------
 // Control IDs
 //-----------------------------------------------------------------------------
 
@@ -379,7 +386,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     MessageBoxW(
                         hwnd,
                         L"配置文件已生成！\n\n请将 device.info 文件复制到副机。",
-                        L"HDC - 主机",
+                        APP_TITLE,
                         MB_OK | MB_ICONINFORMATION);
 
                     // Open Windows Explorer to the file location
@@ -453,7 +460,7 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     HWND hwnd = CreateWindowExW(
         0,
         className,
-        L"HDC - 主机",
+        APP_TITLE,
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, 600, 400,
         nullptr,

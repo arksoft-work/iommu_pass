@@ -33,7 +33,8 @@
 #define IDC_EDIT_LOG     1004
 #define WM_LOG_MESSAGE   (WM_USER + 1)
 
-static const wchar_t* APP_TITLE = L"HDC - 副机 (AMD+Intel)";
+static const wchar_t* APP_VERSION = L"1.0.0.0";
+static const wchar_t* APP_TITLE = L"HDC - 副机 (AMD+Intel) v1.0.0.0";
 static const wchar_t* CLASS_NAME = L"DMAReaperClass";
 
 //-----------------------------------------------------------------------------
