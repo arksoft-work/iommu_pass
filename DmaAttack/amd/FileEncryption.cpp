@@ -153,6 +153,93 @@ bool FileEncryption::EncryptFile(const std::wstring& inputPath, const std::wstri
     return true;
 }
 
+bool FileEncryption::EncryptBuffer(const void* data, size_t size, const std::wstring& outputPath) {
+    if (!m_hKey || !m_hAlgorithm) {
+        SetError(L"Encryption not initialized");
+        return false;
+    }
+
+    if (data == nullptr || size == 0) {
+        SetError(L"Invalid input buffer");
+        return false;
+    }
+
+    const BYTE* plaintext = static_cast<const BYTE*>(data);
+
+    // Generate random IV (nonce)
+    BYTE iv[IV_SIZE];
+    std::random_device rd;
+    std::mt19937 gen(rd());
+    std::uniform_int_distribution<> dis(0, 255);
+    for (size_t i = 0; i < IV_SIZE; i++) {
+        iv[i] = static_cast<BYTE>(dis(gen));
+    }
+
+    // Prepare authentication info for GCM
+    BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO authInfo;
+    BCRYPT_INIT_AUTH_MODE_INFO(authInfo);
+    authInfo.pbNonce = iv;
+    authInfo.cbNonce = IV_SIZE;
+
+    BYTE tag[TAG_SIZE];
+    authInfo.pbTag = tag;
+    authInfo.cbTag = TAG_SIZE;
+
+    // Calculate ciphertext size
+    DWORD cbCiphertext = 0;
+    NTSTATUS status = BCryptEncrypt(
+        m_hKey,
+        const_cast<BYTE*>(plaintext),
+        (ULONG)size,
+        &authInfo,
+        nullptr,
+        0,
+        nullptr,
+        0,
+        &cbCiphertext,
+        0);
+
+    if (!BCRYPT_SUCCESS(status)) {
+        SetError(L"Failed to calculate ciphertext size");
+        return false;
+    }
+
+    // Allocate buffer for ciphertext
+    std::vector<BYTE> ciphertext(cbCiphertext);
+
+    // Encrypt
+    status = BCryptEncrypt(
+        m_hKey,
+        const_cast<BYTE*>(plaintext),
+        (ULONG)size,
+        &authInfo,
+        nullptr,
+        0,
+        ciphertext.data(),
+        cbCiphertext,
+        &cbCiphertext,
+        0);
+
+    if (!BCRYPT_SUCCESS(status)) {
+        SetError(L"Encryption failed");
+        return false;
+    }
+
+    // Write output: [IV (12 bytes)] [Tag (16 bytes)] [Ciphertext]
+    std::vector<BYTE> output;
+    output.reserve(IV_SIZE + TAG_SIZE + cbCiphertext);
+    output.insert(output.end(), iv, iv + IV_SIZE);
+    output.insert(output.end(), tag, tag + TAG_SIZE);
+    output.insert(output.end(), ciphertext.begin(), ciphertext.end());
+
+    if (!WriteFile(outputPath, output.data(), output.size())) {
+        SetError(L"Failed to write encrypted file: " + outputPath);
+        return false;
+    }
+
+    return true;
+}
+
 bool FileEncryption::DecryptFile(const std::wstring& inputPath, const std::wstring& outputPath) {
     if (!m_hKey || !m_hAlgorithm) {
         SetError(L"Encryption not initialized");

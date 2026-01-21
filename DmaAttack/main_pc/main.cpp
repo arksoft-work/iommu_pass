@@ -21,8 +21,89 @@
 
 #include "resource.h"
 #include "FileEncryption.h"
+#include "AllowedDevices.h"
+#include <intrin.h>
 
 namespace {
+
+//-----------------------------------------------------------------------------
+// CPU and System Information Detection
+//-----------------------------------------------------------------------------
+
+enum class CpuVendor { Unknown, Intel, AMD };
+
+struct SystemInfo {
+    CpuVendor cpuVendor = CpuVendor::Unknown;
+    std::wstring cpuVendorString;
+    std::wstring cpuBrandString;
+    uint64_t totalPhysicalMemoryGB = 0;
+    uint64_t totalPhysicalMemoryBytes = 0;
+};
+
+SystemInfo GetSystemInfo() {
+    SystemInfo info;
+
+    // Get CPU vendor using CPUID
+    int cpuInfo[4] = {0};
+    __cpuid(cpuInfo, 0);
+
+    char vendor[13] = {0};
+    memcpy(vendor, &cpuInfo[1], 4);      // EBX
+    memcpy(vendor + 4, &cpuInfo[3], 4);  // EDX
+    memcpy(vendor + 8, &cpuInfo[2], 4);  // ECX
+
+    if (strcmp(vendor, "AuthenticAMD") == 0 || strcmp(vendor, "AMDisbetter!") == 0) {
+        info.cpuVendor = CpuVendor::AMD;
+        info.cpuVendorString = L"AMD";
+    } else if (strcmp(vendor, "GenuineIntel") == 0) {
+        info.cpuVendor = CpuVendor::Intel;
+        info.cpuVendorString = L"Intel";
+    } else {
+        info.cpuVendor = CpuVendor::Unknown;
+        info.cpuVendorString = L"Unknown";
+    }
+
+    // Get CPU brand string (CPUID 0x80000002-0x80000004)
+    char brand[49] = {0};
+    __cpuid(cpuInfo, 0x80000000);
+    if ((unsigned int)cpuInfo[0] >= 0x80000004) {
+        __cpuid(cpuInfo, 0x80000002);
+        memcpy(brand, cpuInfo, 16);
+        __cpuid(cpuInfo, 0x80000003);
+        memcpy(brand + 16, cpuInfo, 16);
+        __cpuid(cpuInfo, 0x80000004);
+        memcpy(brand + 32, cpuInfo, 16);
+
+        // Trim leading spaces
+        char* p = brand;
+        while (*p == ' ') p++;
+
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, p, -1, nullptr, 0);
+        if (wlen > 0) {
+            std::wstring wbrand(wlen, 0);
+            MultiByteToWideChar(CP_UTF8, 0, p, -1, &wbrand[0], wlen);
+            wbrand.resize(wcslen(wbrand.c_str()));
+            info.cpuBrandString = wbrand;
+        }
+    }
+
+    // Get physical memory size
+    MEMORYSTATUSEX memStatus = {0};
+    memStatus.dwLength = sizeof(memStatus);
+    if (GlobalMemoryStatusEx(&memStatus)) {
+        info.totalPhysicalMemoryBytes = memStatus.ullTotalPhys;
+        info.totalPhysicalMemoryGB = (memStatus.ullTotalPhys + (1ULL << 29)) / (1ULL << 30);  // Round to nearest GB
+    }
+
+    return info;
+}
+
+// Global system info (cached)
+static SystemInfo g_systemInfo;
+
+//-----------------------------------------------------------------------------
+// PCI Device Structure
+//-----------------------------------------------------------------------------
 
 struct PciDevice {
     std::wstring name;
@@ -39,6 +120,7 @@ struct PciDevice {
     std::optional<uint32_t> subsysVendorId;
     std::optional<uint32_t> subsysId;
     std::optional<uint32_t> revision;
+    const AllowedDevice* allowedDevice = nullptr;  // Pointer to matched allowed device (null if not allowed)
 };
 
 std::optional<std::wstring> GetDeviceInstanceId(HDEVINFO hDevInfo, SP_DEVINFO_DATA& devInfoData) {
@@ -351,7 +433,13 @@ std::vector<PciDevice> EnumeratePciDevices() {
             ParseIds(d.instanceId, d);
         }
 
-        out.push_back(std::move(d));
+        // Check if this device is in the allowed list
+        d.allowedDevice = FindAllowedDevice(d.vendorId, d.deviceId, d.subsysVendorId, d.subsysId, d.revision);
+
+        // Only add devices that are in the allowed list
+        if (d.allowedDevice != nullptr) {
+            out.push_back(std::move(d));
+        }
     }
 
     SetupDiDestroyDeviceInfoList(hDevInfo);
@@ -461,7 +549,7 @@ std::optional<std::wstring> WriteUtf8File(const std::wstring& fullPath, const st
     return fullPath;
 }
 
-std::wstring BuildJson(const PciDevice& d) {
+std::wstring BuildJson(const PciDevice& d, const SystemInfo& sysInfo) {
     SYSTEMTIME st{};
     GetSystemTime(&st);
     wchar_t iso[32] = {};
@@ -475,9 +563,25 @@ std::wstring BuildJson(const PciDevice& d) {
         st.wMinute,
         st.wSecond);
 
+    // Convert CPU vendor enum to string for JSON
+    std::wstring cpuTypeStr;
+    switch (sysInfo.cpuVendor) {
+        case CpuVendor::AMD:   cpuTypeStr = L"AMD"; break;
+        case CpuVendor::Intel: cpuTypeStr = L"Intel"; break;
+        default:               cpuTypeStr = L"Unknown"; break;
+    }
+
     std::wostringstream ss;
     ss << L"{\n";
     ss << L"  \"generatedUtc\": " << JsonStringOrNull(iso) << L",\n";
+
+    // System information
+    ss << L"  \"cpuType\": " << JsonStringOrNull(cpuTypeStr) << L",\n";
+    ss << L"  \"cpuBrand\": " << JsonStringOrNull(sysInfo.cpuBrandString) << L",\n";
+    ss << L"  \"ramSizeGB\": " << sysInfo.totalPhysicalMemoryGB << L",\n";
+    ss << L"  \"ramSizeBytes\": " << sysInfo.totalPhysicalMemoryBytes << L",\n";
+
+    // PCI device information
     ss << L"  \"name\": " << JsonStringOrNull(d.name) << L",\n";
     ss << L"  \"vendorId\": " << JsonHexOrNull(d.vendorId, 4) << L",\n";
     ss << L"  \"deviceId\": " << JsonHexOrNull(d.deviceId, 4) << L",\n";
@@ -525,9 +629,16 @@ std::wstring BuildDisplayName(const PciDevice& d) {
     ss << L"总线 " << DecOrUnknown(d.bus)
        << L" 设备 " << DecOrUnknown(d.device)
        << L" 功能 " << DecOrUnknown(d.function)
-       << L"  |  "
-       << d.name
-       << L"  (VEN_" << HexOrUnknown(d.vendorId, 4) << L" DEV_" << HexOrUnknown(d.deviceId, 4) << L")";
+       << L"  |  ";
+
+    // Use the allowed device's friendly name if available, otherwise use detected name
+    if (d.allowedDevice != nullptr && d.allowedDevice->friendlyName != nullptr) {
+        ss << d.allowedDevice->friendlyName;
+    } else {
+        ss << d.name;
+    }
+
+    ss << L"  (VEN_" << HexOrUnknown(d.vendorId, 4) << L" DEV_" << HexOrUnknown(d.deviceId, 4) << L")";
     return ss.str();
 }
 
@@ -708,6 +819,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             TryEnableImmersiveDarkMode(hwnd);
 
+            // Initialize system info (CPU type, RAM size)
+            g_systemInfo = GetSystemInfo();
+
             HFONT font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
 
             HWND note = CreateWindowExW(
@@ -747,17 +861,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             SendMessageW(btn, WM_SETFONT, (WPARAM)font, TRUE);
 
             // Add memory protection check button
-            HWND btnCheck = CreateWindowExW(
-                0,
-                L"BUTTON",
-                L"检查保护",
-                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                770, 92, 160, 32,
-                hwnd,
-                (HMENU)IDC_CHECK_PROTECTION,
-                create->hInstance,
-                nullptr);
-            SendMessageW(btnCheck, WM_SETFONT, (WPARAM)font, TRUE);
+            //HWND btnCheck = CreateWindowExW(
+            //    0,
+            //    L"BUTTON",
+            //    L"检查保护",
+            //    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            //    770, 92, 160, 32,
+            //    hwnd,
+            //    (HMENU)IDC_CHECK_PROTECTION,
+            //    create->hInstance,
+            //    nullptr);
+            //SendMessageW(btnCheck, WM_SETFONT, (WPARAM)font, TRUE);
 
             // Small text box to show file location and message
             state->output = CreateWindowExW(
@@ -778,11 +892,43 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 int idx = (int)SendMessageW(state->combo, CB_ADDSTRING, 0, (LPARAM)text.c_str());
                 SendMessageW(state->combo, CB_SETITEMDATA, idx, (LPARAM)i);
             }
+
+            HWND btnGenerate = GetDlgItem(hwnd, IDC_GENERATE);
             if (!state->devices.empty()) {
                 SendMessageW(state->combo, CB_SETCURSEL, 0, 0);
-                SetWindowTextW(state->output, L"请选择一个 PCI 设备，然后点击'生成'按钮。\r\n");
+                EnableWindow(btnGenerate, TRUE);
+
+                // Show system and device info
+                const auto& dev = state->devices[0];
+                std::wostringstream ss;
+
+                // System information
+                ss << L"[系统信息]\r\n";
+                ss << L"CPU: " << g_systemInfo.cpuVendorString << L" - " << g_systemInfo.cpuBrandString << L"\r\n";
+                ss << L"内存: " << g_systemInfo.totalPhysicalMemoryGB << L" GB\r\n\r\n";
+
+                // Device info
+                ss << L"[已找到支持的 DMA 设备]\r\n";
+                ss << BuildDisplayName(dev) << L"\r\n";
+                if (dev.allowedDevice && dev.allowedDevice->notes) {
+                    ss << L"说明: " << dev.allowedDevice->notes << L"\r\n";
+                }
+                ss << L"\r\n请确认设备正确后点击'生成'按钮。\r\n";
+                SetWindowTextW(state->output, ss.str().c_str());
             } else {
-                SetWindowTextW(state->output, L"未找到 PCI 设备。\r\n");
+                EnableWindow(btnGenerate, FALSE);
+
+                // Show system info even when no device found
+                std::wostringstream ss;
+                ss << L"[系统信息]\r\n";
+                ss << L"CPU: " << g_systemInfo.cpuVendorString << L" - " << g_systemInfo.cpuBrandString << L"\r\n";
+                ss << L"内存: " << g_systemInfo.totalPhysicalMemoryGB << L" GB\r\n\r\n";
+                ss << L"!!! 未找到支持的 DMA 设备。\r\n\r\n";
+                ss << L"请检查:\r\n";
+                ss << L"1. DMA 设备是否已正确安装\r\n";
+                ss << L"2. 设备是否在系统中可见 (设备管理器)\r\n";
+                ss << L"3. 设备驱动有没有安装\r\n\r\n";
+                SetWindowTextW(state->output, ss.str().c_str());
             }
 
             return 0;
@@ -796,7 +942,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (idx >= state->devices.size()) return 0;
                 const auto& dev = state->devices[idx];
 
-                auto json = BuildJson(dev);
+                auto json = BuildJson(dev, g_systemInfo);
                 auto saved = SaveJsonNearExe(dev, json);
 
                 if (saved.has_value()) {
@@ -881,7 +1027,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             MoveWindow(GetDlgItem(hwnd, IDC_CHECK_PROTECTION), buttonX, comboTop + buttonHeight + buttonSpacing, buttonWidth, buttonHeight, TRUE);
 
             // Position output box below buttons - grow with window
-            int outputTop = comboTop + buttonHeight + buttonSpacing + buttonHeight + 12;
+            /*int outputTop = comboTop + buttonHeight + buttonSpacing + buttonHeight + 12;*/
+            int outputTop = comboTop + buttonHeight + buttonSpacing + 12;
             int outputHeight = height - outputTop - margin;
             if (outputHeight < 100) outputHeight = 100; // Minimum height
             MoveWindow(state->output, margin, outputTop, width - margin * 2, outputHeight, TRUE);

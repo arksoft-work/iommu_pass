@@ -815,29 +815,64 @@ uint64_t DMAReaper::FindAcpiVendorTable(uint64_t efiSystemTableAddr) {
 
 uint64_t DMAReaper::FindDmarFromRsdp(uint64_t rsdpAddr) {
     try {
-        // RSDT pointer is at rsdpAddr - 4 in the original Python code
-        // This seems to be an offset adjustment; let's read RSDT address
-        uint32_t rsdt32 = ReadU32(rsdpAddr - 4);
-        uint64_t rsdtAddr = rsdt32;
-
-        uint32_t rsdtLen = ReadU32(rsdtAddr + 4);
-        Print("[+] RSDT pointer: 0x%016llX, length = %u\n", rsdtAddr, rsdtLen);
-
-        if (m_config.verbose) {
-            std::vector<uint8_t> rsdtData(rsdtLen);
-            if (ReadBytes(rsdtAddr, rsdtLen, rsdtData.data())) {
-                Print("\n[+] Hexdump of RSDT (length %u bytes) at 0x%016llX:\n\n", rsdtLen, rsdtAddr);
-                Hexdump(rsdtData.data(), rsdtLen, rsdtAddr);
-            }
-        }
-
-        if (rsdtLen < 40) {
-            Print("[-] RSDT length too small\n");
+        // Read RSDP structure properly
+        ACPI_RSDP rsdp;
+        if (!ReadBytes(rsdpAddr, sizeof(rsdp), (uint8_t*)&rsdp)) {
+            Print("[-] Failed to read RSDP at 0x%016llX\n", rsdpAddr);
             return 0;
         }
 
-        uint32_t entryCount = (rsdtLen - 40) / 4;
-        uint64_t entryBase = rsdtAddr + 40;
+        Print("[+] RSDP at: 0x%016llX\n", rsdpAddr);
+        Print("[+] RSDP Revision: %u\n", rsdp.Revision);
+        Print("[+] RSDT Address (32-bit): 0x%08X\n", rsdp.RsdtAddress);
+
+        uint64_t sdtAddr = 0;
+        bool useXsdt = false;
+        int entrySize = 4;  // 32-bit for RSDT, 64-bit for XSDT
+
+        // For ACPI 2.0+ (Revision >= 2), prefer XSDT (64-bit addresses)
+        if (rsdp.Revision >= 2 && rsdp.XsdtAddress != 0) {
+            Print("[+] XSDT Address (64-bit): 0x%016llX\n", rsdp.XsdtAddress);
+            sdtAddr = rsdp.XsdtAddress;
+            useXsdt = true;
+            entrySize = 8;
+        } else {
+            sdtAddr = rsdp.RsdtAddress;
+        }
+
+        if (sdtAddr == 0 || sdtAddr == 0xFFFFFFFF || sdtAddr == 0xFFFFFFFFFFFFFFFFULL) {
+            Print("[-] Invalid SDT address\n");
+            return 0;
+        }
+
+        // Read SDT header
+        ACPI_TABLE_HEADER sdtHeader;
+        if (!ReadBytes(sdtAddr, sizeof(sdtHeader), (uint8_t*)&sdtHeader)) {
+            Print("[-] Failed to read %s header at 0x%016llX\n", useXsdt ? "XSDT" : "RSDT", sdtAddr);
+            return 0;
+        }
+
+        Print("[+] %s at: 0x%016llX, Length: %u\n", useXsdt ? "XSDT" : "RSDT", sdtAddr, sdtHeader.Length);
+
+        if (m_config.verbose) {
+            size_t dumpLen = (sdtHeader.Length < 512) ? sdtHeader.Length : 512;
+            std::vector<uint8_t> sdtData(dumpLen);
+            if (ReadBytes(sdtAddr, dumpLen, sdtData.data())) {
+                Print("\n[+] Hexdump of %s:\n\n", useXsdt ? "XSDT" : "RSDT");
+                Hexdump(sdtData.data(), dumpLen, sdtAddr);
+            }
+        }
+
+        if (sdtHeader.Length < sizeof(ACPI_TABLE_HEADER) + entrySize) {
+            Print("[-] %s length too small: %u\n", useXsdt ? "XSDT" : "RSDT", sdtHeader.Length);
+            return 0;
+        }
+
+        // Calculate number of entries
+        uint32_t entryCount = (sdtHeader.Length - sizeof(ACPI_TABLE_HEADER)) / entrySize;
+        uint64_t entryBase = sdtAddr + sizeof(ACPI_TABLE_HEADER);
+
+        Print("[+] %s has %u table entries\n", useXsdt ? "XSDT" : "RSDT", entryCount);
 
         // Determine target signatures based on CPU type
         bool lookForDmar = (m_config.cpuType == CpuType::Intel || m_config.cpuType == CpuType::Auto);
@@ -849,8 +884,19 @@ uint64_t DMAReaper::FindDmarFromRsdp(uint64_t rsdpAddr) {
             lookForIvrs ? "IVRS (AMD-Vi)" : "");
 
         for (uint32_t i = 0; i < entryCount; i++) {
-            uint32_t subtablePtr32 = ReadU32(entryBase + i * 4);
-            uint64_t subtablePtr = subtablePtr32;
+            uint64_t subtablePtr = 0;
+
+            if (useXsdt) {
+                // XSDT uses 64-bit pointers
+                subtablePtr = ReadU64(entryBase + i * 8);
+            } else {
+                // RSDT uses 32-bit pointers
+                subtablePtr = ReadU32(entryBase + i * 4);
+            }
+
+            if (subtablePtr == 0 || subtablePtr == 0xFFFFFFFFFFFFFFFFULL) {
+                continue;
+            }
 
             uint8_t sig[4];
             if (!ReadBytes(subtablePtr, 4, sig)) {
@@ -982,6 +1028,46 @@ uint64_t DMAReaper::SearchForAllTables(int maxAttempts) {
     uint64_t foundRsdp = 0;
     uint64_t foundEfi = 0;
 
+    // First, search for RSDP in the BIOS ROM area (0xE0000-0xFFFFF)
+    // This is the standard location for RSDP on legacy BIOS and many UEFI systems
+    Print("[*] Checking BIOS ROM area (0xE0000-0xFFFFF) for RSDP...\n");
+    for (uint64_t addr = 0xE0000; addr < 0x100000; addr += 16) {
+        uint8_t buf[36];  // RSDP is 20 bytes (ACPI 1.0) or 36 bytes (ACPI 2.0+)
+        if (!ReadBytes(addr, sizeof(buf), buf)) {
+            continue;
+        }
+
+        if (memcmp(buf, RSDP_SIG, RSDP_SIG_SIZE) == 0) {
+            // Validate checksum
+            uint8_t sum = 0;
+            for (int i = 0; i < 20; i++) {
+                sum += buf[i];
+            }
+            if (sum == 0) {
+                ACPI_RSDP* rsdp = (ACPI_RSDP*)buf;
+                Print("[+] RSDP found in BIOS ROM at 0x%016llX (Revision: %u)\n", addr, rsdp->Revision);
+                foundRsdp = addr;
+
+                // Try to get DMAR/IVRS from RSDP immediately
+                uint64_t iommuTable = FindDmarFromRsdp(foundRsdp);
+                if (iommuTable != 0) {
+                    // Check if it's IVRS or DMAR
+                    uint8_t sig[4];
+                    if (ReadBytes(iommuTable, 4, sig)) {
+                        if (memcmp(sig, "IVRS", 4) == 0) {
+                            Print("[+] Found IVRS via RSDP path\n");
+                            return iommuTable;
+                        } else if (memcmp(sig, "DMAR", 4) == 0) {
+                            Print("[+] Found DMAR via RSDP path\n");
+                            return iommuTable;
+                        }
+                    }
+                }
+                break;  // Found RSDP, continue with normal search
+            }
+        }
+    }
+
     for (uint64_t baseAddr = m_config.minAddr; baseAddr < m_config.maxAddr; baseAddr += PAGE_SIZE * BATCH_SIZE) {
         // Prepare scatter read addresses
         std::vector<uint64_t> batchAddrs;
@@ -1055,14 +1141,29 @@ uint64_t DMAReaper::SearchForAllTables(int maxAttempts) {
                             // Validate ACPI table structure
                             if (offset + sizeof(ACPI_TABLE_HEADER) <= dataLen) {
                                 ACPI_TABLE_HEADER* hdr = (ACPI_TABLE_HEADER*)(data + offset);
-                                if (hdr->Length >= sizeof(ACPI_TABLE_HEADER) && hdr->Length < 0x10000) {
-                                    Print("\n[+] DMAR table found at 0x%016llX (Length: %u)\n", absAddr, hdr->Length);
-                                    foundDmar = absAddr;
+                                // Check length is reasonable and table fits in readable data
+                                if (hdr->Length >= sizeof(DMAR_HEADER) && hdr->Length < 0x10000) {
+                                    // Validate ACPI checksum if we can read the whole table
+                                    bool checksumValid = false;
+                                    if (hdr->Length <= dataLen - offset) {
+                                        uint8_t sum = 0;
+                                        for (uint32_t j = 0; j < hdr->Length; j++) {
+                                            sum += data[offset + j];
+                                        }
+                                        checksumValid = (sum == 0);
+                                    }
 
-                                    // DMAR found - this is what we need for Intel!
-                                    LcMemFree(ppMEMs);
-                                    Print("[+] Search complete - DMAR found (Intel VT-d table)\n");
-                                    return foundDmar;
+                                    if (checksumValid) {
+                                        Print("\n[+] DMAR table found at 0x%016llX (Length: %u, Checksum: OK)\n", absAddr, hdr->Length);
+                                        foundDmar = absAddr;
+
+                                        // DMAR found - this is what we need for Intel!
+                                        LcMemFree(ppMEMs);
+                                        Print("[+] Search complete - DMAR found (Intel VT-d table)\n");
+                                        return foundDmar;
+                                    } else {
+                                        Debug("[!] DMAR candidate at 0x%016llX - checksum invalid or incomplete read\n", absAddr);
+                                    }
                                 }
                             }
                         }
@@ -1541,24 +1642,39 @@ bool DMAReaper::AttackPageTable(uint64_t mmioBase, uint16_t deviceId) {
 
 uint64_t DMAReaper::FindUnusedPhysicalMemory() {
     // Find a region of physical memory that appears unused
-    // We need ~2MB for our page tables (to cover 4GB with 4KB pages)
-    // Look in high memory (above 1GB) where there's usually free space
+    // We need ~2MB for our page tables
+    //
+    // IMPORTANT: The 1GB-2GB range (0x40000000-0x80000000) gets corrupted after
+    // certain games run. We search in higher memory (above 4GB) where there's
+    // typically more free space and less chance of interference.
+    //
+    // Search strategy:
+    //   1. First try high memory (above 4GB) - safest
+    //   2. Then try RAM_SIZE - 512MB region (near top of RAM)
+    //   3. Fallback to a fixed address at 12GB mark
 
     Print("[*] Searching for unused physical memory region...\n");
 
-    // Strategy: Look for pages filled with zeros or 0xFF (likely unused)
-    // Start at 1GB and search upward
-    const uint64_t START_ADDR = 0x40000000;  // 1GB
-    const uint64_t END_ADDR = 0x80000000;    // 2GB
     const uint64_t REGION_SIZE = 0x200000;   // 2MB needed
-    const uint64_t PAGE_SIZE = 0x1000;       // 4KB
 
-    for (uint64_t addr = START_ADDR; addr < END_ADDR; addr += REGION_SIZE) {
-        // Check if this region is likely unused
+    // Calculate RAM size in bytes (use config or default to 16GB)
+    uint64_t ramSizeBytes = m_config.ramSizeGB * (1ULL << 30);
+    if (ramSizeBytes < (4ULL << 30)) {
+        ramSizeBytes = 16ULL << 30;  // Default to 16GB if not set
+    }
+
+    // Strategy 1: Search high memory (4GB to RAM_SIZE - 1GB)
+    // This region is typically less used by the OS kernel and games
+    uint64_t highStart = 4ULL << 30;  // 4GB
+    uint64_t highEnd = ramSizeBytes - (1ULL << 30);  // RAM_SIZE - 1GB
+
+    Print("[*] Searching high memory (0x%llX - 0x%llX)...\n", highStart, highEnd);
+
+    for (uint64_t addr = highStart; addr < highEnd; addr += REGION_SIZE) {
         bool regionFree = true;
 
         // Sample a few pages in this region
-        for (uint64_t offset = 0; offset < REGION_SIZE && regionFree; offset += 0x10000) {
+        for (uint64_t offset = 0; offset < REGION_SIZE && regionFree; offset += 0x40000) {
             uint64_t checkAddr = addr + offset;
             uint8_t sample[64];
 
@@ -1570,7 +1686,7 @@ uint64_t DMAReaper::FindUnusedPhysicalMemory() {
             // Check if page is all zeros or all 0xFF (likely unused)
             bool allZero = true;
             bool allFF = true;
-            for (int i = 0; i < sizeof(sample); i++) {
+            for (size_t i = 0; i < sizeof(sample); i++) {
                 if (sample[i] != 0x00) allZero = false;
                 if (sample[i] != 0xFF) allFF = false;
             }
@@ -1586,8 +1702,54 @@ uint64_t DMAReaper::FindUnusedPhysicalMemory() {
         }
     }
 
-    // Fallback: Use a fixed high address that's usually safe
-    uint64_t fallbackAddr = 0x70000000;  // 1.75GB
+    // Strategy 2: Try near top of RAM (RAM_SIZE - 512MB to RAM_SIZE - 256MB)
+    // This region is often unused physical memory holes
+    uint64_t topStart = ramSizeBytes - (512ULL << 20);  // RAM_SIZE - 512MB
+    uint64_t topEnd = ramSizeBytes - (256ULL << 20);    // RAM_SIZE - 256MB
+
+    Print("[*] Searching near top of RAM (0x%llX - 0x%llX)...\n", topStart, topEnd);
+
+    for (uint64_t addr = topStart; addr < topEnd; addr += REGION_SIZE) {
+        bool regionFree = true;
+
+        for (uint64_t offset = 0; offset < REGION_SIZE && regionFree; offset += 0x40000) {
+            uint64_t checkAddr = addr + offset;
+            uint8_t sample[64];
+
+            if (!ReadBytes(checkAddr, sizeof(sample), sample)) {
+                regionFree = false;
+                break;
+            }
+
+            bool allZero = true;
+            bool allFF = true;
+            for (size_t i = 0; i < sizeof(sample); i++) {
+                if (sample[i] != 0x00) allZero = false;
+                if (sample[i] != 0xFF) allFF = false;
+            }
+
+            if (!allZero && !allFF) {
+                regionFree = false;
+            }
+        }
+
+        if (regionFree) {
+            Print("[+] Found unused region at 0x%016llX (size: 0x%llX)\n", addr, REGION_SIZE);
+            return addr;
+        }
+    }
+
+    // Fallback: Use fixed address at ~12GB (0x300000000)
+    // This is typically safe as it's above where most kernel data resides
+    // but below where AC page tables are (we saw AC uses ~13.8GB)
+    uint64_t fallbackAddr = 0x300000000ULL;  // 12GB
+
+    // If RAM is less than 14GB, use a proportionally lower address
+    if (ramSizeBytes < (14ULL << 30)) {
+        fallbackAddr = (ramSizeBytes * 3) / 4;  // 75% of RAM
+        fallbackAddr &= ~(REGION_SIZE - 1);     // Align to 2MB
+    }
+
     Print("[!] No clearly unused region found, using fallback: 0x%016llX\n", fallbackAddr);
     return fallbackAddr;
 }
@@ -2529,35 +2691,16 @@ bool DMAReaper::AnalyzePageTableRanges(uint64_t pageTableRoot, int pagingMode) {
         return true;
     }
 
-    // Detect TARGET PC's RAM size by probing physical memory via DMA
-    // We probe at 1GB boundaries to find the highest valid address
-    Print("\n  Detecting target PC RAM size via DMA probe...\n");
-
-    uint64_t ramGigabytes = 0;
-    uint8_t probeBuf[8];
-
-    // Probe at 1GB intervals from high to low to find RAM extent
-    // Start from 256GB and work down (covers most consumer/workstation systems)
-    for (uint64_t gb = 256; gb >= 1; gb--) {
-        // Probe at offset 0x1000 into each GB region (avoid first page)
-        uint64_t probeAddr = (gb - 1) * 0x40000000ULL + 0x1000;
-        if (ReadBytes(probeAddr, sizeof(probeBuf), probeBuf)) {
-            // Found readable memory at this GB region
-            ramGigabytes = gb;
-            break;
-        }
-    }
-
+    // Use RAM size from device.info (already passed via config)
+    uint64_t ramGigabytes = m_config.ramSizeGB;
     if (ramGigabytes == 0) {
-        // Fallback: assume 32GB if detection fails
-        ramGigabytes = 32;
-        Print("  [!] Could not detect RAM size via DMA, assuming 32GB\n");
-    } else {
-        Print("  Target PC RAM detected: ~%llu GB\n", ramGigabytes);
+        ramGigabytes = 64;  // Default fallback
     }
 
     // Cap at 512GB (one PML4 entry covers 512GB)
     if (ramGigabytes > 512) ramGigabytes = 512;
+
+    Print("\n  Using RAM size from device.info: %llu GB\n", ramGigabytes);
 
     Print("  Walking page tables (0 - %llu GB)...\n\n", ramGigabytes);
 
@@ -2947,4 +3090,761 @@ uint64_t DMAReaper::FindMcfgBase() {
     }
 
     return 0;
+}
+
+//=============================================================================
+// Common IOMMU Functions (dispatch to AMD/Intel based on detected CPU type)
+//=============================================================================
+
+uint64_t DMAReaper::FindIommuMmioBase() {
+    Print("[*] Searching for IOMMU MMIO base...\n");
+
+    // First, search for IOMMU table (IVRS or DMAR)
+    uint64_t tableAddr = SearchForAllTables(m_config.intensity);
+    if (tableAddr == 0) {
+        Print("[-] Failed to find IOMMU table (IVRS/DMAR)\n");
+        return 0;
+    }
+
+    // Check what type of table we found
+    char sig[5] = {0};
+    if (!ReadBytes(tableAddr, 4, (uint8_t*)sig)) {
+        Print("[-] Failed to read table signature\n");
+        return 0;
+    }
+
+    if (memcmp(sig, "IVRS", 4) == 0) {
+        m_detectedCpuType = CpuType::AMD;
+        m_iommuTableAddr = tableAddr;
+        Print("[+] Detected AMD IOMMU\n");
+        return FindAmdIommuMmioBase();
+    } else if (memcmp(sig, "DMAR", 4) == 0) {
+        m_detectedCpuType = CpuType::Intel;
+        m_iommuTableAddr = tableAddr;
+        Print("[+] Detected Intel VT-d\n");
+        return FindIntelVtdMmioBase();
+    }
+
+    Print("[-] Unknown table signature: %.4s\n", sig);
+    return 0;
+}
+
+//=============================================================================
+// AMD IOMMU Implementation
+//=============================================================================
+
+uint64_t DMAReaper::FindAmdIommuMmioBase() {
+    if (m_iommuTableAddr == 0) {
+        Print("[-] No IVRS table address set\n");
+        return 0;
+    }
+
+    IVRS_HEADER ivrsHeader;
+    if (!ReadBytes(m_iommuTableAddr, sizeof(ivrsHeader), (uint8_t*)&ivrsHeader)) {
+        Print("[-] Failed to read IVRS header\n");
+        return 0;
+    }
+
+    Print("[+] IVRS table at: 0x%016llX (Length: %u)\n", m_iommuTableAddr, ivrsHeader.Header.Length);
+
+    std::vector<uint8_t> tableData(ivrsHeader.Header.Length);
+    if (!ReadBytes(m_iommuTableAddr, ivrsHeader.Header.Length, tableData.data())) {
+        Print("[-] Failed to read full IVRS table\n");
+        return 0;
+    }
+
+    size_t offset = sizeof(IVRS_HEADER);
+    while (offset < ivrsHeader.Header.Length) {
+        uint8_t blockType = tableData[offset];
+        uint16_t blockLength = *(uint16_t*)(tableData.data() + offset + 2);
+        if (blockLength == 0) break;
+
+        // IVHD block types: 0x10 (Legacy), 0x11 (Standard), 0x40 (Extended)
+        if (blockType == 0x10 || blockType == 0x11 || blockType == 0x40) {
+            if (offset + 16 <= ivrsHeader.Header.Length) {
+                uint64_t mmioBase = *(uint64_t*)(tableData.data() + offset + 8);
+                Print("[+] AMD IOMMU MMIO Base: 0x%016llX\n", mmioBase);
+                return mmioBase;
+            }
+        }
+        offset += blockLength;
+    }
+
+    Print("[-] No IVHD block found in IVRS table\n");
+    return 0;
+}
+
+uint64_t DMAReaper::BuildAmdIdentityPageTables(uint64_t baseAddr) {
+    Print("[*] Building AMD identity-mapped page tables at 0x%016llX\n", baseAddr);
+
+    const uint64_t PAGE_SIZE_LOCAL = 0x1000;
+    const uint64_t LARGE_PAGE_SIZE = 0x200000;  // 2MB
+    const int NUM_GB_TO_MAP = 64;
+
+    // AMD IOMMU PTE: Present=bit0, IR=bit61, IW=bit62
+    const uint64_t PERM_BITS = (1ULL << 0) | (1ULL << 61) | (1ULL << 62);
+    const uint64_t LARGE_PAGE_BIT = (1ULL << 7);
+
+    uint64_t pml4Addr = baseAddr;
+    uint64_t pdptAddr = baseAddr + PAGE_SIZE_LOCAL;
+    uint64_t pdBaseAddr = baseAddr + (2 * PAGE_SIZE_LOCAL);
+
+    // Build PML4
+    uint8_t pml4[0x1000] = {0};
+    uint64_t* pml4Entries = (uint64_t*)pml4;
+    pml4Entries[0] = pdptAddr | PERM_BITS;
+    if (!WriteBytes(pml4Addr, 0x1000, pml4)) {
+        Print("[-] Failed to write PML4\n");
+        return 0;
+    }
+
+    // Build PDPT
+    uint8_t pdpt[0x1000] = {0};
+    uint64_t* pdptEntries = (uint64_t*)pdpt;
+    for (int i = 0; i < NUM_GB_TO_MAP; i++) {
+        pdptEntries[i] = (pdBaseAddr + (i * PAGE_SIZE_LOCAL)) | PERM_BITS;
+    }
+    if (!WriteBytes(pdptAddr, 0x1000, pdpt)) {
+        Print("[-] Failed to write PDPT\n");
+        return 0;
+    }
+
+    // Build PD tables
+    for (int pdIndex = 0; pdIndex < NUM_GB_TO_MAP; pdIndex++) {
+        uint8_t pd[0x1000] = {0};
+        uint64_t* pdEntries = (uint64_t*)pd;
+        for (int i = 0; i < 512; i++) {
+            uint64_t physAddr = ((uint64_t)pdIndex * 512 + i) * LARGE_PAGE_SIZE;
+            pdEntries[i] = physAddr | PERM_BITS | LARGE_PAGE_BIT;
+        }
+        if (!WriteBytes(pdBaseAddr + (pdIndex * PAGE_SIZE_LOCAL), 0x1000, pd)) {
+            Print("[-] Failed to write PD[%d]\n", pdIndex);
+            return 0;
+        }
+    }
+
+    Print("[+] AMD page tables built: %d GB identity mapping\n", NUM_GB_TO_MAP);
+    return pml4Addr;
+}
+
+bool DMAReaper::AmdPreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
+    Print("\n");
+    Print("============================================================\n");
+    Print("  AMD IOMMU Preemptive Protection\n");
+    Print("============================================================\n");
+    Print("  MMIO Base: 0x%016llX\n", mmioBase);
+    Print("  Device ID: 0x%04X\n", deviceId);
+    Print("============================================================\n\n");
+
+    // Step 1: Get Device Table Base
+    Print("[*] Step 1: Locating Device Table Base...\n");
+    uint64_t deviceTableBase = GetDeviceTableBase(mmioBase);
+    if (deviceTableBase == 0) {
+        Print("[-] Failed to get Device Table Base\n");
+        return false;
+    }
+    Print("[+] Device Table Base: 0x%016llX\n\n", deviceTableBase);
+
+    // Step 2: Read current DTE
+    Print("[*] Step 2: Reading current DTE...\n");
+    AMD_DEVICE_TABLE_ENTRY currentDte;
+    if (!ReadDeviceTableEntry(deviceTableBase, deviceId, currentDte)) {
+        Print("[-] Failed to read current DTE\n");
+        return false;
+    }
+
+    bool currentValid = (currentDte.qword0 & 0x1) != 0;
+    int currentMode = (currentDte.qword0 >> 9) & 0x7;
+    uint64_t currentRoot = currentDte.qword0 & 0x000FFFFFFFFFF000ULL;
+
+    Print("[+] Current DTE: Valid=%s, Mode=%d, Root=0x%016llX\n\n",
+          currentValid ? "YES" : "NO", currentMode, currentRoot);
+
+    // Step 3: Find memory for page tables
+    Print("[*] Step 3: Finding memory for page tables...\n");
+    uint64_t tableMemory = FindUnusedPhysicalMemory();
+    if (tableMemory == 0) {
+        Print("[-] Failed to find unused memory\n");
+        return false;
+    }
+
+    // Step 4: Build identity-mapped page tables
+    Print("[*] Step 4: Building page tables...\n");
+    uint64_t pageTableRoot = BuildAmdIdentityPageTables(tableMemory);
+    if (pageTableRoot == 0) {
+        Print("[-] Failed to build page tables\n");
+        return false;
+    }
+    Print("[+] Page tables at: 0x%016llX\n\n", pageTableRoot);
+
+    // Step 5: Create new DTE
+    Print("[*] Step 5: Creating new DTE...\n");
+    AMD_DEVICE_TABLE_ENTRY newDte;
+    newDte.qword0 = 0x6000000000000000ULL |
+                    (pageTableRoot & 0x000FFFFFFFFFF000ULL) |
+                    (4ULL << 9) |  // Mode = 4 (4-level paging)
+                    0x3;           // Valid=1, TV=1
+    newDte.qword1 = currentDte.qword1 != 0 ? currentDte.qword1 : 0x0000010000000001ULL;
+    newDte.qword2 = currentDte.qword2;
+    newDte.qword3 = 0;
+
+    // Step 6: Write new DTE
+    Print("[*] Step 6: Writing new DTE...\n");
+    if (!WriteDeviceTableEntry(deviceTableBase, deviceId, newDte)) {
+        Print("[-] Failed to write DTE\n");
+        return false;
+    }
+
+    // Reinforce DTE write
+    for (int i = 0; i < 10; i++) {
+        WriteDeviceTableEntry(deviceTableBase, deviceId, newDte);
+        Sleep(5);
+    }
+    Print("[+] DTE written successfully\n\n");
+
+    // Step 7: Verify
+    Print("[*] Step 7: Verifying...\n");
+    AMD_DEVICE_TABLE_ENTRY verifyDte;
+    if (ReadDeviceTableEntry(deviceTableBase, deviceId, verifyDte)) {
+        uint64_t verifyRoot = verifyDte.qword0 & 0x000FFFFFFFFFF000ULL;
+        int verifyMode = (verifyDte.qword0 >> 9) & 0x7;
+
+        if (verifyRoot == pageTableRoot && verifyMode == 4) {
+            Print("[+] SUCCESS: DTE configured correctly!\n");
+        } else {
+            Print("[!] WARNING: DTE values unexpected\n");
+        }
+    }
+
+    Print("\n");
+    Print("============================================================\n");
+    Print("  AMD Preemptive Protection Complete\n");
+    Print("  Page Table Root: 0x%016llX\n", pageTableRoot);
+    Print("  Run the game NOW while protection is active!\n");
+    Print("============================================================\n\n");
+
+    return true;
+}
+
+bool DMAReaper::AmdScanDeviceTable(uint64_t deviceTableBase) {
+    Print("Scanning for PROTECTED devices (AMD IOMMU, Bus 0-10)...\n\n");
+
+    int protectedDevices = 0;
+    std::set<uint64_t> seenPageTableRoots;
+
+    struct ProtectedDevice {
+        uint16_t deviceId;
+        uint8_t bus, dev, func;
+        int pagingMode;
+        uint64_t pageTableRoot;
+    };
+    std::vector<ProtectedDevice> protectedList;
+
+    for (uint16_t deviceId = 0x0000; deviceId <= 0x0AFF; deviceId++) {
+        AMD_DEVICE_TABLE_ENTRY dte;
+        if (!ReadDeviceTableEntry(deviceTableBase, deviceId, dte)) {
+            continue;
+        }
+
+        bool valid = (dte.qword0 & 0x1) != 0;
+        if (!valid) continue;
+
+        bool translationValid = (dte.qword0 & 0x2) != 0;
+        int pagingMode = (dte.qword0 >> 9) & 0x7;
+        uint64_t pageTableRoot = dte.qword0 & 0x000FFFFFFFFFF000ULL;
+
+        if (translationValid && pagingMode > 0 && pageTableRoot != 0) {
+            ProtectedDevice pd;
+            pd.deviceId = deviceId;
+            pd.bus = (deviceId >> 8) & 0xFF;
+            pd.dev = (deviceId >> 3) & 0x1F;
+            pd.func = deviceId & 0x07;
+            pd.pagingMode = pagingMode;
+            pd.pageTableRoot = pageTableRoot;
+
+            protectedList.push_back(pd);
+            protectedDevices++;
+        }
+    }
+
+    if (protectedDevices == 0) {
+        Print("[+] No protected devices found - all devices have passthrough access!\n");
+        return true;
+    }
+
+    Print("============================================================\n");
+    Print("  Found %d PROTECTED devices:\n", protectedDevices);
+    Print("============================================================\n\n");
+
+    Print("DeviceID  Bus:Dev.Fn  Mode  PageTableRoot\n");
+    Print("----------------------------------------------------------\n");
+
+    for (const auto& pd : protectedList) {
+        Print("0x%04X    %02X:%02X.%X     %d     0x%016llX\n",
+              pd.deviceId, pd.bus, pd.dev, pd.func,
+              pd.pagingMode, pd.pageTableRoot);
+    }
+    Print("----------------------------------------------------------\n");
+
+    for (const auto& pd : protectedList) {
+        if (seenPageTableRoots.find(pd.pageTableRoot) != seenPageTableRoots.end()) {
+            continue;
+        }
+        seenPageTableRoots.insert(pd.pageTableRoot);
+
+        Print("\n============================================================\n");
+        Print("  Page Table 0x%016llX (Mode=%d)\n", pd.pageTableRoot, pd.pagingMode);
+        Print("============================================================\n");
+
+        AnalyzeAmdPageTableRanges(pd.pageTableRoot, pd.pagingMode);
+    }
+
+    return true;
+}
+
+bool DMAReaper::AnalyzeAmdPageTableRanges(uint64_t pageTableRoot, int pagingMode) {
+    if (pagingMode == 0 || pageTableRoot == 0) {
+        Print("  Passthrough mode - all memory accessible\n");
+        return true;
+    }
+
+    // Detect RAM size via DMA probing
+    uint64_t ramGigabytes = 0;
+    uint8_t probeBuf[8];
+    for (uint64_t gb = 256; gb >= 1; gb--) {
+        uint64_t probeAddr = (gb - 1) * 0x40000000ULL + 0x1000;
+        if (ReadBytes(probeAddr, sizeof(probeBuf), probeBuf)) {
+            ramGigabytes = gb;
+            break;
+        }
+    }
+
+    if (ramGigabytes == 0) ramGigabytes = 4;
+
+    Print("  Target RAM: %llu GB\n", ramGigabytes);
+
+    // Read PML4
+    uint8_t pml4Data[0x1000];
+    if (!ReadBytes(pageTableRoot, 0x1000, pml4Data)) {
+        Print("  [-] Failed to read PML4\n");
+        return false;
+    }
+
+    uint64_t* pml4Entries = (uint64_t*)pml4Data;
+    if (!(pml4Entries[0] & 0x1)) {
+        Print("  BLOCKED: All memory (PML4[0] not present)\n");
+        return true;
+    }
+
+    uint64_t pdptAddr = pml4Entries[0] & 0x000FFFFFFFFFF000ULL;
+    uint8_t pdptData[0x1000];
+    if (!ReadBytes(pdptAddr, 0x1000, pdptData)) {
+        Print("  [-] Failed to read PDPT\n");
+        return false;
+    }
+
+    uint64_t allowedGB = 0, blockedGB = 0;
+    uint64_t* pdptEntries = (uint64_t*)pdptData;
+    for (uint64_t gb = 0; gb < ramGigabytes && gb < 512; gb++) {
+        if (pdptEntries[gb] & 0x1) {
+            allowedGB++;
+        } else {
+            blockedGB++;
+        }
+    }
+
+    Print("  ALLOWED: %llu GB, BLOCKED: %llu GB\n", allowedGB, blockedGB);
+    return true;
+}
+
+//=============================================================================
+// Intel VT-d Implementation
+//=============================================================================
+
+uint64_t DMAReaper::FindIntelVtdMmioBase() {
+    if (m_iommuTableAddr == 0) {
+        Print("[-] No DMAR table address set\n");
+        return 0;
+    }
+
+    DMAR_HEADER dmarHeader;
+    if (!ReadBytes(m_iommuTableAddr, sizeof(dmarHeader), (uint8_t*)&dmarHeader)) {
+        Print("[-] Failed to read DMAR header\n");
+        return 0;
+    }
+
+    Print("[+] DMAR table at: 0x%016llX (Length: %u)\n", m_iommuTableAddr, dmarHeader.Header.Length);
+
+    // Validate DMAR table length - must be larger than header to contain DRHD
+    if (dmarHeader.Header.Length <= sizeof(DMAR_HEADER)) {
+        Print("[-] Invalid DMAR table: Length %u is too small (need > %zu)\n",
+              dmarHeader.Header.Length, sizeof(DMAR_HEADER));
+        Print("[!] This may be a false positive DMAR signature. Ensure VT-d is enabled in BIOS.\n");
+        return 0;
+    }
+
+    Print("[+] Host Address Width: %d bits\n", dmarHeader.HostAddressWidth + 1);
+
+    std::vector<uint8_t> tableData(dmarHeader.Header.Length);
+    if (!ReadBytes(m_iommuTableAddr, dmarHeader.Header.Length, tableData.data())) {
+        Print("[-] Failed to read full DMAR table\n");
+        return 0;
+    }
+
+    // Parse remapping structures - look for DRHD
+    size_t offset = sizeof(DMAR_HEADER);
+    while (offset + 4 <= dmarHeader.Header.Length) {
+        uint16_t structType = *(uint16_t*)(tableData.data() + offset);
+        uint16_t structLength = *(uint16_t*)(tableData.data() + offset + 2);
+
+        Debug("[*] DMAR structure at offset %zu: Type=0x%04X, Length=%u\n", offset, structType, structLength);
+
+        if (structLength == 0) break;
+
+        // DRHD = 0x0000
+        if (structType == 0x0000 && offset + sizeof(DMAR_DRHD) <= dmarHeader.Header.Length) {
+            DMAR_DRHD* drhd = (DMAR_DRHD*)(tableData.data() + offset);
+            Print("[+] Found DRHD: Segment=%d, Flags=0x%02X\n", drhd->Segment, drhd->Flags);
+            Print("[+] Intel VT-d MMIO Base: 0x%016llX\n", drhd->RegisterBase);
+            return drhd->RegisterBase;
+        }
+
+        offset += structLength;
+    }
+
+    Print("[-] No DRHD structure found in DMAR table\n");
+    return 0;
+}
+
+uint64_t DMAReaper::BuildIntelIdentityPageTables(uint64_t baseAddr) {
+    Print("[*] Building Intel identity-mapped page tables at 0x%016llX\n", baseAddr);
+
+    const uint64_t PAGE_SIZE_LOCAL = 0x1000;
+    const uint64_t LARGE_PAGE_SIZE = 0x200000;  // 2MB
+    const int NUM_GB_TO_MAP = 64;
+
+    // Intel VT-d PTE: R=bit0, W=bit1, SuperPage=bit7
+    const uint64_t PERM_BITS = 0x3;  // R + W
+    const uint64_t LARGE_PAGE_BIT = (1ULL << 7);
+
+    uint64_t pml4Addr = baseAddr;
+    uint64_t pdptAddr = baseAddr + PAGE_SIZE_LOCAL;
+    uint64_t pdBaseAddr = baseAddr + (2 * PAGE_SIZE_LOCAL);
+
+    // Build PML4
+    uint8_t pml4[0x1000] = {0};
+    uint64_t* pml4Entries = (uint64_t*)pml4;
+    pml4Entries[0] = pdptAddr | PERM_BITS;
+    if (!WriteBytes(pml4Addr, 0x1000, pml4)) {
+        Print("[-] Failed to write PML4\n");
+        return 0;
+    }
+
+    // Build PDPT
+    uint8_t pdpt[0x1000] = {0};
+    uint64_t* pdptEntries = (uint64_t*)pdpt;
+    for (int i = 0; i < NUM_GB_TO_MAP; i++) {
+        pdptEntries[i] = (pdBaseAddr + (i * PAGE_SIZE_LOCAL)) | PERM_BITS;
+    }
+    if (!WriteBytes(pdptAddr, 0x1000, pdpt)) {
+        Print("[-] Failed to write PDPT\n");
+        return 0;
+    }
+
+    // Build PD tables with 2MB large pages
+    for (int pdIndex = 0; pdIndex < NUM_GB_TO_MAP; pdIndex++) {
+        uint8_t pd[0x1000] = {0};
+        uint64_t* pdEntries = (uint64_t*)pd;
+        for (int i = 0; i < 512; i++) {
+            uint64_t physAddr = ((uint64_t)pdIndex * 512 + i) * LARGE_PAGE_SIZE;
+            pdEntries[i] = physAddr | PERM_BITS | LARGE_PAGE_BIT;
+        }
+        if (!WriteBytes(pdBaseAddr + (pdIndex * PAGE_SIZE_LOCAL), 0x1000, pd)) {
+            Print("[-] Failed to write PD[%d]\n", pdIndex);
+            return 0;
+        }
+    }
+
+    Print("[+] Intel page tables built: %d GB identity mapping\n", NUM_GB_TO_MAP);
+    return pml4Addr;
+}
+
+bool DMAReaper::ReadRootTableEntry(uint64_t rootTableBase, uint8_t bus, INTEL_ROOT_TABLE_ENTRY& rte) {
+    uint64_t rteAddr = rootTableBase + (bus * sizeof(INTEL_ROOT_TABLE_ENTRY));
+    return ReadBytes(rteAddr, sizeof(INTEL_ROOT_TABLE_ENTRY), (uint8_t*)&rte);
+}
+
+bool DMAReaper::WriteRootTableEntry(uint64_t rootTableBase, uint8_t bus, const INTEL_ROOT_TABLE_ENTRY& rte) {
+    uint64_t rteAddr = rootTableBase + (bus * sizeof(INTEL_ROOT_TABLE_ENTRY));
+    return WriteBytes(rteAddr, sizeof(INTEL_ROOT_TABLE_ENTRY), (const uint8_t*)&rte);
+}
+
+bool DMAReaper::ReadContextTableEntry(uint64_t contextTableBase, uint8_t devfn, INTEL_CONTEXT_TABLE_ENTRY& cte) {
+    uint64_t cteAddr = contextTableBase + (devfn * sizeof(INTEL_CONTEXT_TABLE_ENTRY));
+    return ReadBytes(cteAddr, sizeof(INTEL_CONTEXT_TABLE_ENTRY), (uint8_t*)&cte);
+}
+
+bool DMAReaper::WriteContextTableEntry(uint64_t contextTableBase, uint8_t devfn, const INTEL_CONTEXT_TABLE_ENTRY& cte) {
+    uint64_t cteAddr = contextTableBase + (devfn * sizeof(INTEL_CONTEXT_TABLE_ENTRY));
+    return WriteBytes(cteAddr, sizeof(INTEL_CONTEXT_TABLE_ENTRY), (const uint8_t*)&cte);
+}
+
+bool DMAReaper::IntelPreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
+    Print("\n");
+    Print("============================================================\n");
+    Print("  Intel VT-d Preemptive Protection\n");
+    Print("============================================================\n");
+    Print("  MMIO Base: 0x%016llX\n", mmioBase);
+    Print("  Device ID: 0x%04X\n", deviceId);
+    Print("============================================================\n\n");
+
+    uint8_t bus = (deviceId >> 8) & 0xFF;
+    uint8_t dev = (deviceId >> 3) & 0x1F;
+    uint8_t func = deviceId & 0x07;
+    uint8_t devfn = (dev << 3) | func;
+
+    Print("[*] Target: Bus %02X, Dev %02X, Func %X (devfn=0x%02X)\n\n", bus, dev, func, devfn);
+
+    // Step 1: Get Root Table Base
+    Print("[*] Step 1: Locating Root Table Base...\n");
+    uint64_t rootTableBase = ReadU64(mmioBase + INTEL_VTD_MMIO::RTADDR_REG) & 0xFFFFFFFFFFFFF000ULL;
+    if (rootTableBase == 0) {
+        Print("[-] Failed to get Root Table Base\n");
+        return false;
+    }
+    Print("[+] Root Table Base: 0x%016llX\n\n", rootTableBase);
+
+    // Step 2: Read current Root Table Entry for this bus
+    Print("[*] Step 2: Reading Root Table Entry for bus %02X...\n", bus);
+    INTEL_ROOT_TABLE_ENTRY currentRte;
+    if (!ReadRootTableEntry(rootTableBase, bus, currentRte)) {
+        Print("[-] Failed to read Root Table Entry\n");
+        return false;
+    }
+
+    bool rtePresent = currentRte.IsPresent();
+    uint64_t contextTableBase = currentRte.GetContextTablePtr();
+
+    Print("[+] Current RTE: Present=%s, ContextTable=0x%016llX\n\n",
+          rtePresent ? "YES" : "NO", contextTableBase);
+
+    // Step 3: Find memory for our structures
+    Print("[*] Step 3: Finding memory for page tables and context table...\n");
+    uint64_t tableMemory = FindUnusedPhysicalMemory();
+    if (tableMemory == 0) {
+        Print("[-] Failed to find unused memory\n");
+        return false;
+    }
+
+    // Layout:
+    //   tableMemory + 0x00000: Page Tables (PML4, PDPT, PDs) - ~264KB
+    //   tableMemory + 0x50000: Context Table (4KB)
+    uint64_t pageTableBase = tableMemory;
+    uint64_t newContextTableBase = tableMemory + 0x50000;
+
+    // Step 4: Build identity-mapped page tables
+    Print("[*] Step 4: Building page tables...\n");
+    uint64_t pageTableRoot = BuildIntelIdentityPageTables(pageTableBase);
+    if (pageTableRoot == 0) {
+        Print("[-] Failed to build page tables\n");
+        return false;
+    }
+    Print("[+] Page tables at: 0x%016llX\n\n", pageTableRoot);
+
+    // Step 5: Create/update Context Table
+    Print("[*] Step 5: Creating Context Table...\n");
+
+    uint8_t contextTable[0x1000] = {0};
+
+    // Create Context Table Entry for our device
+    INTEL_CONTEXT_TABLE_ENTRY* ctePtr = (INTEL_CONTEXT_TABLE_ENTRY*)contextTable + devfn;
+
+    // Intel CTE format:
+    //   lo[0]: Present
+    //   lo[1]: Fault Processing Disable
+    //   lo[3:2]: Translation Type (1 = translate all, 2 = pass-through)
+    //   lo[51:12]: Second Level Page Table Pointer
+    //   hi[2:0]: Address Width (AGAW) - 2 = 48-bit (4-level), 1 = 39-bit (3-level)
+    //   hi[23:8]: Domain ID
+
+    ctePtr->lo = 0x1 |                                    // Present
+                 (1ULL << 2) |                            // Translation Type = 1 (translate all)
+                 (pageTableRoot & 0x000FFFFFFFFFF000ULL); // Page Table Pointer
+    ctePtr->hi = 0x2 |                                    // AGAW = 2 (48-bit, 4-level)
+                 (1ULL << 8);                             // Domain ID = 1
+
+    if (!WriteBytes(newContextTableBase, 0x1000, contextTable)) {
+        Print("[-] Failed to write Context Table\n");
+        return false;
+    }
+    Print("[+] Context Table at: 0x%016llX\n\n", newContextTableBase);
+
+    // Step 6: Update Root Table Entry to point to our Context Table
+    Print("[*] Step 6: Updating Root Table Entry...\n");
+    INTEL_ROOT_TABLE_ENTRY newRte;
+    newRte.lo = 0x1 | (newContextTableBase & 0x000FFFFFFFFFF000ULL);  // Present + Context Table Ptr
+    newRte.hi = 0;
+
+    if (!WriteRootTableEntry(rootTableBase, bus, newRte)) {
+        Print("[-] Failed to write Root Table Entry\n");
+        return false;
+    }
+
+    // Reinforce write
+    for (int i = 0; i < 10; i++) {
+        WriteRootTableEntry(rootTableBase, bus, newRte);
+        Sleep(5);
+    }
+    Print("[+] Root Table Entry written successfully\n\n");
+
+    // Step 7: Verify
+    Print("[*] Step 7: Verifying...\n");
+    INTEL_ROOT_TABLE_ENTRY verifyRte;
+    if (ReadRootTableEntry(rootTableBase, bus, verifyRte)) {
+        if (verifyRte.IsPresent() && verifyRte.GetContextTablePtr() == newContextTableBase) {
+            Print("[+] SUCCESS: Root Table Entry configured correctly!\n");
+        } else {
+            Print("[!] WARNING: Root Table Entry values unexpected\n");
+        }
+    }
+
+    Print("\n");
+    Print("============================================================\n");
+    Print("  Intel VT-d Preemptive Protection Complete\n");
+    Print("  Root Table Entry: Bus %02X -> Context Table 0x%016llX\n", bus, newContextTableBase);
+    Print("  Context Table Entry: devfn %02X -> Page Table 0x%016llX\n", devfn, pageTableRoot);
+    Print("  Run the game NOW while protection is active!\n");
+    Print("============================================================\n\n");
+
+    return true;
+}
+
+bool DMAReaper::AnalyzeIntelPageTableRanges(uint64_t pageTableRoot, int level) {
+    if (pageTableRoot == 0) {
+        Print("  No page table - pass-through mode\n");
+        return true;
+    }
+
+    // Read PML4 and check entries
+    uint8_t pml4Data[0x1000];
+    if (!ReadBytes(pageTableRoot, 0x1000, pml4Data)) {
+        Print("  [-] Failed to read PML4\n");
+        return false;
+    }
+
+    uint64_t* pml4Entries = (uint64_t*)pml4Data;
+    if (!(pml4Entries[0] & 0x1)) {  // Intel uses bit 0 for R (present)
+        Print("  BLOCKED: All memory (PML4[0] not present)\n");
+        return true;
+    }
+
+    uint64_t pdptAddr = pml4Entries[0] & 0x000FFFFFFFFFF000ULL;
+    uint8_t pdptData[0x1000];
+    if (!ReadBytes(pdptAddr, 0x1000, pdptData)) {
+        Print("  [-] Failed to read PDPT\n");
+        return false;
+    }
+
+    uint64_t allowedGB = 0, blockedGB = 0;
+    uint64_t* pdptEntries = (uint64_t*)pdptData;
+    for (int gb = 0; gb < 64; gb++) {  // Check first 64GB
+        if (pdptEntries[gb] & 0x1) {
+            allowedGB++;
+        } else {
+            blockedGB++;
+        }
+    }
+
+    Print("  ALLOWED: %llu GB, BLOCKED: %llu GB\n", allowedGB, blockedGB);
+    return true;
+}
+
+bool DMAReaper::IntelScanRootTable(uint64_t rootTableBase) {
+    Print("Scanning for PROTECTED devices (Intel VT-d, Bus 0-10)...\n\n");
+
+    int protectedDevices = 0;
+    std::set<uint64_t> seenPageTableRoots;
+
+    struct ProtectedDevice {
+        uint8_t bus, dev, func;
+        int translationType;
+        uint64_t pageTableRoot;
+    };
+    std::vector<ProtectedDevice> protectedList;
+
+    // Scan buses 0-10
+    for (uint8_t bus = 0; bus <= 10; bus++) {
+        INTEL_ROOT_TABLE_ENTRY rte;
+        if (!ReadRootTableEntry(rootTableBase, bus, rte)) {
+            continue;
+        }
+
+        if (!rte.IsPresent()) continue;
+
+        uint64_t contextTableBase = rte.GetContextTablePtr();
+        if (contextTableBase == 0) continue;
+
+        // Scan all devices on this bus (32 devices x 8 functions = 256 entries)
+        for (uint8_t devfn = 0; devfn < 256; devfn++) {
+            INTEL_CONTEXT_TABLE_ENTRY cte;
+            if (!ReadContextTableEntry(contextTableBase, devfn, cte)) {
+                continue;
+            }
+
+            if (!cte.IsPresent()) continue;
+
+            int translationType = cte.GetTranslationType();
+            uint64_t pageTableRoot = cte.GetPageTablePtr();
+
+            // Translation Type: 0=untranslated, 1=translate all, 2=pass-through
+            if (translationType == 1 && pageTableRoot != 0) {
+                ProtectedDevice pd;
+                pd.bus = bus;
+                pd.dev = (devfn >> 3) & 0x1F;
+                pd.func = devfn & 0x07;
+                pd.translationType = translationType;
+                pd.pageTableRoot = pageTableRoot;
+
+                protectedList.push_back(pd);
+                protectedDevices++;
+            }
+        }
+    }
+
+    if (protectedDevices == 0) {
+        Print("[+] No protected devices found - all devices have passthrough access!\n");
+        return true;
+    }
+
+    Print("============================================================\n");
+    Print("  Found %d PROTECTED devices:\n", protectedDevices);
+    Print("============================================================\n\n");
+
+    Print("Bus:Dev.Fn  TransType  PageTableRoot\n");
+    Print("----------------------------------------------------------\n");
+
+    for (const auto& pd : protectedList) {
+        const char* transTypeStr = (pd.translationType == 1) ? "Translate" :
+                                   (pd.translationType == 2) ? "PassThru" : "Unknown";
+        Print("%02X:%02X.%X     %-9s  0x%016llX\n",
+              pd.bus, pd.dev, pd.func,
+              transTypeStr, pd.pageTableRoot);
+    }
+    Print("----------------------------------------------------------\n");
+
+    // Analyze unique page table roots
+    for (const auto& pd : protectedList) {
+        if (seenPageTableRoots.find(pd.pageTableRoot) != seenPageTableRoots.end()) {
+            continue;
+        }
+        seenPageTableRoots.insert(pd.pageTableRoot);
+
+        Print("\n============================================================\n");
+        Print("  Page Table 0x%016llX\n", pd.pageTableRoot);
+        Print("============================================================\n");
+
+        AnalyzeIntelPageTableRanges(pd.pageTableRoot, 4);
+    }
+
+    return true;
 }

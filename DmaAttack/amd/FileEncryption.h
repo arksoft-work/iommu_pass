@@ -17,6 +17,10 @@ public:
     // Returns true on success, false on failure
     bool EncryptFile(const std::wstring& inputPath, const std::wstring& outputPath);
 
+    // Encrypt data from memory buffer and save to output path
+    // Returns true on success, false on failure
+    bool EncryptBuffer(const void* data, size_t size, const std::wstring& outputPath);
+
     // Decrypt a file and save to output path
     // Returns true on success, false on failure
     bool DecryptFile(const std::wstring& inputPath, const std::wstring& outputPath);

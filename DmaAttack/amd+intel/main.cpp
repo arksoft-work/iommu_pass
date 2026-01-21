@@ -1,69 +1,120 @@
 /**
  * @file main.cpp
- * @brief DMAReaper - IOMMU Bypass Tool (AMD & Intel)
- *
- * Simplified workflow:
- *   1. Read device.json for target device (bus/dev/func)
- *   2. Auto-detect CPU type (AMD IOMMU / Intel VT-d)
- *   3. Scan IOMMU and locate MMIO base
- *   4. Run preemptive protection
- *   5. Verify success
+ * @brief DMAReaper - IOMMU Bypass Tool (AMD & Intel) - Win32 UI
  */
 
+#pragma execution_character_set("utf-8")
+
 #include "DMAReaper.h"
+#include "FileEncryption.h"
+#include "resource.h"
+#include <Windows.h>
+#include <winhttp.h>
+#include <CommCtrl.h>
+#include <commdlg.h>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <string>
+#include <vector>
+#include <thread>
+#include <mutex>
+
+#pragma comment(lib, "comctl32.lib")
 
 //-----------------------------------------------------------------------------
-// JSON Parser (minimal - for device.json)
+// Constants
 //-----------------------------------------------------------------------------
+
+#define IDC_BTN_SELECT   1001
+#define IDC_EDIT_FILE    1002
+#define IDC_BTN_START    1003
+#define IDC_BTN_DETECT   1005
+#define IDC_EDIT_LOG     1004
+#define WM_LOG_MESSAGE   (WM_USER + 1)
+
+static const wchar_t* APP_TITLE = L"HDC - 副机 (AMD+Intel)";
+static const wchar_t* CLASS_NAME = L"DMAReaperClass";
+
+//-----------------------------------------------------------------------------
+// Globals
+//-----------------------------------------------------------------------------
+
+static HWND g_hWnd = nullptr;
+static HWND g_hBtnSelect = nullptr;
+static HWND g_hEditFile = nullptr;
+static HWND g_hBtnStart = nullptr;
+static HWND g_hBtnDetect = nullptr;
+static HWND g_hEditLog = nullptr;
+static HFONT g_hFont = nullptr;
+static std::string g_logBuffer;  // In-memory log buffer (no temp file on disk)
+static std::mutex g_logMutex;
+static bool g_running = false;
+static std::wstring g_deviceFilePath;
+
+//-----------------------------------------------------------------------------
+// Device Config
+//-----------------------------------------------------------------------------
+
+// CPU type enumeration
+enum class CpuType { Unknown, Intel, AMD };
 
 struct DeviceConfig {
+    // PCI device information
     int bus = -1;
     int device = -1;
     int function = -1;
     char name[256] = {0};
+
+    // System information
+    CpuType cpuType = CpuType::Unknown;
+    char cpuTypeStr[32] = {0};
+    char cpuBrand[128] = {0};
+    uint64_t ramSizeGB = 0;
+    uint64_t ramSizeBytes = 0;
+
     bool valid = false;
 };
 
-// Simple JSON value extractor
+static DeviceConfig g_deviceConfig;
+
 static bool GetJsonInt(const char* json, const char* key, int& value) {
     char searchKey[64];
     snprintf(searchKey, sizeof(searchKey), "\"%s\"", key);
-
     const char* pos = strstr(json, searchKey);
     if (!pos) return false;
-
     pos = strchr(pos, ':');
     if (!pos) return false;
     pos++;
-
-    // Skip whitespace
     while (*pos == ' ' || *pos == '\t' || *pos == '\n' || *pos == '\r') pos++;
-
     value = atoi(pos);
+    return true;
+}
+
+static bool GetJsonUInt64(const char* json, const char* key, uint64_t& value) {
+    char searchKey[64];
+    snprintf(searchKey, sizeof(searchKey), "\"%s\"", key);
+    const char* pos = strstr(json, searchKey);
+    if (!pos) return false;
+    pos = strchr(pos, ':');
+    if (!pos) return false;
+    pos++;
+    while (*pos == ' ' || *pos == '\t' || *pos == '\n' || *pos == '\r') pos++;
+    value = _strtoui64(pos, nullptr, 10);
     return true;
 }
 
 static bool GetJsonString(const char* json, const char* key, char* value, size_t maxLen) {
     char searchKey[64];
     snprintf(searchKey, sizeof(searchKey), "\"%s\"", key);
-
     const char* pos = strstr(json, searchKey);
     if (!pos) return false;
-
     pos = strchr(pos, ':');
     if (!pos) return false;
     pos++;
-
-    // Skip whitespace
     while (*pos == ' ' || *pos == '\t' || *pos == '\n' || *pos == '\r') pos++;
-
     if (*pos != '"') return false;
     pos++;
-
     size_t i = 0;
     while (*pos && *pos != '"' && i < maxLen - 1) {
         value[i++] = *pos++;
@@ -72,13 +123,24 @@ static bool GetJsonString(const char* json, const char* key, char* value, size_t
     return true;
 }
 
-static DeviceConfig LoadDeviceConfig(const char* path) {
+static DeviceConfig LoadDeviceConfig(const wchar_t* path) {
     DeviceConfig config;
 
-    // Read file
-    std::ifstream file(path);
+    // Get temp path
+    wchar_t tempPath[MAX_PATH];
+    GetTempPathW(MAX_PATH, tempPath);
+    wcscat_s(tempPath, L"device_temp.json");
+
+    // Decrypt the file
+    FileEncryption enc;
+    if (!enc.DecryptFile(path, tempPath)) {
+        return config;
+    }
+
+    // Read the decrypted file
+    std::ifstream file(tempPath);
     if (!file.is_open()) {
-        printf("[-] Cannot open device config: %s\n", path);
+        DeleteFileW(tempPath);
         return config;
     }
 
@@ -86,207 +148,588 @@ static DeviceConfig LoadDeviceConfig(const char* path) {
                         std::istreambuf_iterator<char>());
     file.close();
 
+    // Delete temp file
+    DeleteFileW(tempPath);
+
     const char* json = content.c_str();
 
-    // Parse required fields
-    if (!GetJsonInt(json, "bus", config.bus)) {
-        printf("[-] Missing 'bus' in config\n");
-        return config;
-    }
-
-    if (!GetJsonInt(json, "device", config.device)) {
-        printf("[-] Missing 'device' in config\n");
-        return config;
-    }
-
-    if (!GetJsonInt(json, "function", config.function)) {
-        printf("[-] Missing 'function' in config\n");
-        return config;
-    }
-
+    // Parse PCI device information
+    if (!GetJsonInt(json, "bus", config.bus)) return config;
+    if (!GetJsonInt(json, "device", config.device)) return config;
+    if (!GetJsonInt(json, "function", config.function)) return config;
     GetJsonString(json, "name", config.name, sizeof(config.name));
+
+    // Parse system information
+    GetJsonString(json, "cpuType", config.cpuTypeStr, sizeof(config.cpuTypeStr));
+    GetJsonString(json, "cpuBrand", config.cpuBrand, sizeof(config.cpuBrand));
+    GetJsonUInt64(json, "ramSizeGB", config.ramSizeGB);
+    GetJsonUInt64(json, "ramSizeBytes", config.ramSizeBytes);
+
+    // Determine CPU type enum from string
+    if (_stricmp(config.cpuTypeStr, "AMD") == 0) {
+        config.cpuType = CpuType::AMD;
+    } else if (_stricmp(config.cpuTypeStr, "Intel") == 0) {
+        config.cpuType = CpuType::Intel;
+    } else {
+        config.cpuType = CpuType::Unknown;
+    }
 
     config.valid = true;
     return config;
 }
 
 //-----------------------------------------------------------------------------
-// Command Line Parsing
+// Logging - Separate UI and File logging
 //-----------------------------------------------------------------------------
 
-void PrintUsage(const char* progName) {
-    printf("Usage: %s [options]\n", progName);
-    printf("\n");
-    printf("Options:\n");
-    printf("  -c, --config FILE   Device config file (default: device.json)\n");
-    printf("  -d, --device DEV    LeechCore device string (default: fpga)\n");
-    printf("  -r, --remote ADDR   Remote LeechCore agent (e.g., rpc://192.168.1.100)\n");
-    printf("  -l, --list          List protected devices only (don't apply bypass)\n");
-    printf("  -v, --verbose       Enable verbose debug output\n");
-    printf("  -h, --help          Show this help message\n");
-    printf("\n");
-    printf("Device Config (device.json):\n");
-    printf("  {\n");
-    printf("    \"bus\": 3,\n");
-    printf("    \"device\": 0,\n");
-    printf("    \"function\": 0,\n");
-    printf("    \"name\": \"DMA Board\"\n");
-    printf("  }\n");
-    printf("\n");
-    printf("Examples:\n");
-    printf("  %s                        # Run with device.json\n", progName);
-    printf("  %s -c mydevice.json       # Use custom config\n", progName);
-    printf("  %s -l                     # List protected devices\n", progName);
-    printf("  %s -r rpc://192.168.1.100 # Connect to remote agent\n", progName);
-    printf("\n");
+static void AppendLog(const wchar_t* text) {
+    if (!g_hEditLog) return;
+
+    int len = GetWindowTextLength(g_hEditLog);
+    SendMessage(g_hEditLog, EM_SETSEL, len, len);
+    SendMessage(g_hEditLog, EM_REPLACESEL, FALSE, (LPARAM)text);
+    SendMessage(g_hEditLog, EM_SCROLLCARET, 0, 0);
+}
+
+// Write only to log file (detailed)
+static void LogToFile(const char* message) {
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    g_logBuffer.append(message);
+}
+
+// Write only to UI (minimal)
+static void LogToUI(const wchar_t* message) {
+    PostMessage(g_hWnd, WM_LOG_MESSAGE, 0, (LPARAM)_wcsdup(message));
+}
+
+static void OnLogMessage(LogLevel level, const char* message, void* userData) {
+    // Always write detailed logs to file
+    LogToFile(message);
+
+    // Only show minimal UI messages
+    if (level == LogLevel::UI) {
+        // Don't show the actual message, let the code control UI display
+    }
 }
 
 //-----------------------------------------------------------------------------
-// Main Entry Point
+// Worker Thread
 //-----------------------------------------------------------------------------
 
-int main(int argc, char* argv[]) {
-    const char* configPath = "device.json";
-    const char* device = "fpga";
-    const char* remote = nullptr;
-    bool verbose = false;
-    bool listOnly = false;
+// Helper function to encrypt and save log from memory buffer
+static void EncryptAndSaveLog() {
+    std::lock_guard<std::mutex> lock(g_logMutex);
 
-    // Parse command line arguments
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            PrintUsage(argv[0]);
-            return 0;
-        }
-        else if ((strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--config") == 0) && i + 1 < argc) {
-            configPath = argv[++i];
-        }
-        else if ((strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--device") == 0) && i + 1 < argc) {
-            device = argv[++i];
-        }
-        else if ((strcmp(argv[i], "-r") == 0 || strcmp(argv[i], "--remote") == 0) && i + 1 < argc) {
-            remote = argv[++i];
-        }
-        else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) {
-            verbose = true;
-        }
-        else if (strcmp(argv[i], "-l") == 0 || strcmp(argv[i], "--list") == 0) {
-            listOnly = true;
-        }
-        else {
-            printf("Unknown option: %s\n", argv[i]);
-            PrintUsage(argv[0]);
-            return 1;
-        }
+    g_logBuffer.append("\n=== End of Log ===\n");
+
+    // Encrypt directly from memory buffer - no temp file ever touches disk
+    std::wstring encryptedLogPath = L"hdc.log";
+    FileEncryption enc;
+    enc.EncryptBuffer(g_logBuffer.data(), g_logBuffer.size(), encryptedLogPath);
+
+    // Clear the buffer
+    g_logBuffer.clear();
+    g_logBuffer.shrink_to_fit();
+}
+
+static void DiagnosticWorkerThread() {
+    // Clear log buffer and start fresh (all logging in memory)
+    {
+        std::lock_guard<std::mutex> lock(g_logMutex);
+        g_logBuffer.clear();
     }
 
-    printf("\n");
-    printf("============================================================\n");
-    printf("  DMAReaper - IOMMU Bypass Tool (AMD & Intel)\n");
-    printf("============================================================\n\n");
+    // Write header
+    LogToFile("############################################################\n");
+    LogToFile("##                                                        ##\n");
+    LogToFile("##              DIAGNOSTIC MODE (READ-ONLY)               ##\n");
+    LogToFile("##                AMD & Intel Support                     ##\n");
+    LogToFile("##                                                        ##\n");
+    LogToFile("##  This scan reads IOMMU state without any modification  ##\n");
+    LogToFile("##                                                        ##\n");
+    LogToFile("############################################################\n\n");
 
-    // Step 1: Load device config
-    printf("[*] Step 1: Loading device configuration...\n");
-    DeviceConfig devConfig = LoadDeviceConfig(configPath);
-    if (!devConfig.valid) {
-        printf("[-] Failed to load device config from: %s\n", configPath);
-        printf("\n[!] Create device.json with your DMA board's bus/device/function:\n");
-        printf("    {\n");
-        printf("      \"bus\": 3,\n");
-        printf("      \"device\": 0,\n");
-        printf("      \"function\": 0\n");
-        printf("    }\n");
-        return 1;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char logMsg[512];
+    snprintf(logMsg, sizeof(logMsg), "[*] Start Time: %04d-%02d-%02d %02d:%02d:%02d\n\n",
+             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    LogToFile(logMsg);
+
+    if (!g_deviceConfig.valid) {
+        LogToFile("[-] ERROR: Device configuration invalid\n");
+        LogToUI(L"错误: 配置无效\r\n");
+        EncryptAndSaveLog();
+        g_running = false;
+        PostMessage(g_hWnd, WM_LOG_MESSAGE, 1, 0);
+        return;
     }
 
-    // Calculate Device ID from bus/device/function
-    uint16_t deviceId = ((devConfig.bus & 0xFF) << 8) |
-                        ((devConfig.device & 0x1F) << 3) |
-                        (devConfig.function & 0x07);
+    // Log system information
+    LogToFile("============================================================\n");
+    LogToFile("  System Information (from main PC)\n");
+    LogToFile("============================================================\n");
+    snprintf(logMsg, sizeof(logMsg), "    CPU Type: %s\n", g_deviceConfig.cpuTypeStr);
+    LogToFile(logMsg);
+    snprintf(logMsg, sizeof(logMsg), "    CPU Brand: %s\n",
+             g_deviceConfig.cpuBrand[0] ? g_deviceConfig.cpuBrand : "Unknown");
+    LogToFile(logMsg);
+    snprintf(logMsg, sizeof(logMsg), "    RAM Size: %llu GB\n\n",
+             (unsigned long long)g_deviceConfig.ramSizeGB);
+    LogToFile(logMsg);
 
-    printf("[+] Target device: %s\n", devConfig.name[0] ? devConfig.name : "DMA Board");
-    printf("    Bus: %d, Device: %d, Function: %d\n",
-           devConfig.bus, devConfig.device, devConfig.function);
-    printf("    Device ID: 0x%04X\n\n", deviceId);
+    uint16_t deviceId = ((g_deviceConfig.bus & 0xFF) << 8) |
+                        ((g_deviceConfig.device & 0x1F) << 3) |
+                        (g_deviceConfig.function & 0x07);
 
-    // Step 2: Initialize DMA connection
-    printf("[*] Step 2: Initializing DMA connection...\n");
+    LogToFile("============================================================\n");
+    LogToFile("  Target Device Information\n");
+    LogToFile("============================================================\n");
+    snprintf(logMsg, sizeof(logMsg), "    Name: %s\n",
+             g_deviceConfig.name[0] ? g_deviceConfig.name : "Unknown Device");
+    LogToFile(logMsg);
+    snprintf(logMsg, sizeof(logMsg), "    PCI Location: Bus %d, Device %d, Function %d\n",
+             g_deviceConfig.bus, g_deviceConfig.device, g_deviceConfig.function);
+    LogToFile(logMsg);
+    snprintf(logMsg, sizeof(logMsg), "    Device ID (encoded): 0x%04X\n\n", deviceId);
+    LogToFile(logMsg);
+
+    LogToUI(L"诊断中...\r\n");
+
+    // Initialize DMA
     DMAReaper reaper;
     DMAReaper::Config config;
-    config.verbose = verbose;
+    config.verbose = true;
     config.cpuType = DMAReaper::CpuType::Auto;  // Auto-detect CPU type
+    config.ramSizeGB = g_deviceConfig.ramSizeGB > 0 ? g_deviceConfig.ramSizeGB : 64;
     reaper.SetConfig(config);
+    reaper.SetLogCallback(OnLogMessage, nullptr);
 
-    if (!reaper.Initialize(device, remote)) {
-        printf("[-] Failed to initialize DMA device\n");
-        return 1;
+    LogToFile("[*] Initializing DMA connection...\n");
+
+    if (!reaper.Initialize("fpga", nullptr)) {
+        LogToFile("[-] ERROR: Failed to connect to DMA device\n");
+        LogToUI(L"连接失败\r\n");
+        EncryptAndSaveLog();
+        g_running = false;
+        PostMessage(g_hWnd, WM_LOG_MESSAGE, 1, 0);
+        return;
     }
-    printf("[+] DMA connection established\n\n");
 
-    // Step 3: Find IOMMU MMIO Base (this also detects CPU type)
-    printf("[*] Step 3: Scanning for IOMMU MMIO base...\n");
+    LogToFile("[+] DMA device connected successfully\n\n");
+
+    // Find IOMMU
+    LogToFile("[*] Searching for IOMMU...\n");
     uint64_t mmioBase = reaper.FindIommuMmioBase();
     if (mmioBase == 0) {
-        printf("[-] Failed to find IOMMU MMIO base\n");
-        printf("[!] Try specifying manually or check if IOMMU is enabled in BIOS\n");
+        LogToFile("[-] ERROR: IOMMU not found\n");
+        LogToUI(L"未找到IOMMU\r\n");
         reaper.Close();
-        return 1;
+        EncryptAndSaveLog();
+        g_running = false;
+        PostMessage(g_hWnd, WM_LOG_MESSAGE, 1, 0);
+        return;
     }
 
-    // Display detected CPU type
+    // Log detected CPU type
     DMAReaper::CpuType detectedCpu = reaper.GetDetectedCpuType();
     const char* cpuTypeStr = (detectedCpu == DMAReaper::CpuType::Intel) ? "Intel VT-d" : "AMD IOMMU";
-    printf("[+] Detected: %s\n", cpuTypeStr);
-    printf("[+] IOMMU MMIO Base: 0x%016llX\n\n", mmioBase);
+    snprintf(logMsg, sizeof(logMsg), "[+] Detected: %s\n", cpuTypeStr);
+    LogToFile(logMsg);
+    snprintf(logMsg, sizeof(logMsg), "[+] IOMMU found at MMIO base: 0x%016llX\n\n",
+             (unsigned long long)mmioBase);
+    LogToFile(logMsg);
 
-    // Step 4: Get Device/Root Table Base
-    const char* tableTypeStr = (detectedCpu == DMAReaper::CpuType::Intel) ? "Root Table" : "Device Table";
-    printf("[*] Step 4: Locating %s...\n", tableTypeStr);
-    uint64_t deviceTableBase = reaper.GetDeviceTableBase(mmioBase);
-    if (deviceTableBase == 0) {
-        printf("[-] Failed to get %s Base\n", tableTypeStr);
-        reaper.Close();
-        return 1;
+    // Run diagnostic scan (read-only)
+    LogToFile("############################################################\n");
+    LogToFile("##  DIAGNOSTIC SCAN - Reading IOMMU Protection State      ##\n");
+    LogToFile("############################################################\n\n");
+    bool success = reaper.DiagnosticScan(mmioBase, deviceId);
+
+    reaper.Close();
+    LogToFile("\n[*] DMA device connection closed\n\n");
+
+    if (success) {
+        LogToFile("############################################################\n");
+        LogToFile("##  DIAGNOSTIC COMPLETE                                   ##\n");
+        LogToFile("############################################################\n");
+        LogToUI(L"诊断完成 - 查看hdc.log\r\n");
+    } else {
+        LogToFile("############################################################\n");
+        LogToFile("##  DIAGNOSTIC FAILED                                     ##\n");
+        LogToFile("############################################################\n");
+        LogToUI(L"诊断失败\r\n");
     }
-    printf("[+] %s Base: 0x%016llX\n\n", tableTypeStr, deviceTableBase);
 
-    // If list only mode, show protected devices and exit
-    if (listOnly) {
-        printf("[*] Listing protected devices...\n\n");
-        reaper.ScanDeviceTable(deviceTableBase);
+    // Encrypt and save log from memory buffer
+    EncryptAndSaveLog();
+
+    g_running = false;
+    PostMessage(g_hWnd, WM_LOG_MESSAGE, 1, 0);
+}
+
+static void WorkerThread() {
+    // Clear log buffer and start fresh (all logging in memory)
+    {
+        std::lock_guard<std::mutex> lock(g_logMutex);
+        g_logBuffer.clear();
+    }
+
+    // Write header
+    LogToFile("============================================================\n");
+    LogToFile("  DMAReaper Detailed Log (AMD & Intel Support)\n");
+    LogToFile("============================================================\n\n");
+
+    // Log timestamp
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char logMsg[512];
+    snprintf(logMsg, sizeof(logMsg), "[*] Start Time: %04d-%02d-%02d %02d:%02d:%02d\n\n",
+             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    LogToFile(logMsg);
+
+    if (!g_deviceConfig.valid) {
+        LogToFile("[-] ERROR: Device configuration invalid\n");
+        LogToFile("    Please ensure the device.info file is valid and not corrupted.\n");
+        LogToUI(L"错误: 配置无效\r\n");
+        EncryptAndSaveLog();
+        g_running = false;
+        PostMessage(g_hWnd, WM_LOG_MESSAGE, 1, 0);
+        return;
+    }
+
+    // Log system information from config
+    LogToFile("============================================================\n");
+    LogToFile("  System Information (from main PC)\n");
+    LogToFile("============================================================\n");
+    snprintf(logMsg, sizeof(logMsg), "    CPU Type: %s\n", g_deviceConfig.cpuTypeStr);
+    LogToFile(logMsg);
+    snprintf(logMsg, sizeof(logMsg), "    CPU Brand: %s\n",
+             g_deviceConfig.cpuBrand[0] ? g_deviceConfig.cpuBrand : "Unknown");
+    LogToFile(logMsg);
+    snprintf(logMsg, sizeof(logMsg), "    RAM Size: %llu GB (%llu bytes)\n",
+             (unsigned long long)g_deviceConfig.ramSizeGB,
+             (unsigned long long)g_deviceConfig.ramSizeBytes);
+    LogToFile(logMsg);
+    LogToFile("\n");
+
+    uint16_t deviceId = ((g_deviceConfig.bus & 0xFF) << 8) |
+                        ((g_deviceConfig.device & 0x1F) << 3) |
+                        (g_deviceConfig.function & 0x07);
+
+    // Log device information
+    LogToFile("============================================================\n");
+    LogToFile("  Target Device Information\n");
+    LogToFile("============================================================\n");
+    snprintf(logMsg, sizeof(logMsg), "    Name: %s\n",
+             g_deviceConfig.name[0] ? g_deviceConfig.name : "Unknown Device");
+    LogToFile(logMsg);
+    snprintf(logMsg, sizeof(logMsg), "    PCI Location: Bus %d, Device %d, Function %d\n",
+             g_deviceConfig.bus, g_deviceConfig.device, g_deviceConfig.function);
+    LogToFile(logMsg);
+    snprintf(logMsg, sizeof(logMsg), "    Device ID (encoded): 0x%04X\n", deviceId);
+    LogToFile(logMsg);
+    snprintf(logMsg, sizeof(logMsg), "    RAM to map: %llu GB\n\n",
+             (unsigned long long)g_deviceConfig.ramSizeGB);
+    LogToFile(logMsg);
+
+    LogToUI(L"正在处理...\r\n");
+
+    // Initialize DMA
+    DMAReaper reaper;
+    DMAReaper::Config config;
+    config.verbose = true;
+    config.cpuType = DMAReaper::CpuType::Auto;  // Auto-detect CPU type
+    config.ramSizeGB = g_deviceConfig.ramSizeGB > 0 ? g_deviceConfig.ramSizeGB : 64;
+    reaper.SetConfig(config);
+    reaper.SetLogCallback(OnLogMessage, nullptr);
+
+    snprintf(logMsg, sizeof(logMsg), "[*] Configured RAM size for page tables: %llu GB\n",
+             (unsigned long long)config.ramSizeGB);
+    LogToFile(logMsg);
+    LogToFile("[*] CPU type: Auto-detect (AMD IOMMU or Intel VT-d)\n");
+    LogToFile("[*] Initializing DMA connection...\n");
+
+    if (!reaper.Initialize("fpga", nullptr)) {
+        LogToFile("[-] ERROR: Failed to connect to DMA device\n");
+        LogToUI(L"连接失败\r\n");
+        EncryptAndSaveLog();
+        g_running = false;
+        PostMessage(g_hWnd, WM_LOG_MESSAGE, 1, 0);
+        return;
+    }
+
+    LogToFile("[+] DMA device connected successfully\n\n");
+
+    // Find IOMMU
+    LogToFile("[*] Searching for IOMMU...\n");
+    uint64_t mmioBase = reaper.FindIommuMmioBase();
+    if (mmioBase == 0) {
+        LogToFile("[-] ERROR: IOMMU not found\n");
+        LogToUI(L"未找到关键数据点\r\n");
         reaper.Close();
-        printf("\nPress Enter to exit...");
-        getchar();
+        EncryptAndSaveLog();
+        g_running = false;
+        PostMessage(g_hWnd, WM_LOG_MESSAGE, 1, 0);
+        return;
+    }
+
+    // Log detected CPU type
+    DMAReaper::CpuType detectedCpu = reaper.GetDetectedCpuType();
+    const char* cpuTypeStr = (detectedCpu == DMAReaper::CpuType::Intel) ? "Intel VT-d" : "AMD IOMMU";
+    snprintf(logMsg, sizeof(logMsg), "[+] Detected: %s\n", cpuTypeStr);
+    LogToFile(logMsg);
+    snprintf(logMsg, sizeof(logMsg), "[+] IOMMU found at MMIO base: 0x%016llX\n\n",
+             (unsigned long long)mmioBase);
+    LogToFile(logMsg);
+
+    // Apply protection
+    LogToFile("[*] Applying DMA protection...\n");
+    LogToFile("    This may take a few moments...\n\n");
+
+    bool success = reaper.PreemptiveProtect(mmioBase, deviceId);
+
+    LogToFile("\n");
+
+    reaper.Close();
+    LogToFile("[*] DMA device connection closed\n\n");
+
+    if (success) {
+        LogToFile("==============================================\n");
+        LogToFile("[+] SUCCESS: Protection applied successfully!\n");
+        LogToFile("==============================================\n");
+        LogToFile("\n[*] You can now start the game.\n");
+        LogToUI(L"成功\r\n");
+    } else {
+        LogToFile("==============================================\n");
+        LogToFile("[-] FAILURE: Could not apply protection\n");
+        LogToFile("==============================================\n");
+        LogToUI(L"失败\r\n");
+    }
+
+    // Encrypt and save log from memory buffer
+    EncryptAndSaveLog();
+
+    g_running = false;
+    PostMessage(g_hWnd, WM_LOG_MESSAGE, 1, 0);  // Signal completion
+}
+
+//-----------------------------------------------------------------------------
+// Window Procedure
+//-----------------------------------------------------------------------------
+
+static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_CREATE:
+        return 0;
+
+    case WM_COMMAND:
+        if (LOWORD(wParam) == IDC_BTN_SELECT && HIWORD(wParam) == BN_CLICKED) {
+            // Open file dialog
+            OPENFILENAMEW ofn = {0};
+            wchar_t szFile[MAX_PATH] = {0};
+
+            ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = hWnd;
+            ofn.lpstrFile = szFile;
+            ofn.nMaxFile = MAX_PATH;
+            ofn.lpstrFilter = L"主机文件 (*.info)\0*.info\0所有文件 (*.*)\0*.*\0";
+            ofn.nFilterIndex = 1;
+            ofn.lpstrTitle = L"选择主机文件";
+            ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
+
+            if (GetOpenFileNameW(&ofn)) {
+                g_deviceFilePath = szFile;
+                SetWindowTextW(g_hEditFile, szFile);
+
+                // Try to load device config
+                g_deviceConfig = LoadDeviceConfig(szFile);
+                if (g_deviceConfig.valid) {
+                    EnableWindow(g_hBtnStart, TRUE);
+                    EnableWindow(g_hBtnDetect, TRUE);
+                    SetWindowTextW(g_hEditLog, L"文件已加载\r\n");
+                } else {
+                    EnableWindow(g_hBtnStart, FALSE);
+                    EnableWindow(g_hBtnDetect, FALSE);
+                    SetWindowTextW(g_hEditLog, L"文件加载失败\r\n");
+                }
+            }
+        }
+        else if (LOWORD(wParam) == IDC_BTN_START && HIWORD(wParam) == BN_CLICKED) {
+            if (!g_running && g_deviceConfig.valid) {
+                g_running = true;
+                EnableWindow(g_hBtnStart, FALSE);
+                EnableWindow(g_hBtnDetect, FALSE);
+                EnableWindow(g_hBtnSelect, FALSE);
+                SetWindowTextW(g_hEditLog, L"");
+                std::thread(WorkerThread).detach();
+            }
+        }
+        else if (LOWORD(wParam) == IDC_BTN_DETECT && HIWORD(wParam) == BN_CLICKED) {
+            if (!g_running && g_deviceConfig.valid) {
+                g_running = true;
+                EnableWindow(g_hBtnStart, FALSE);
+                EnableWindow(g_hBtnDetect, FALSE);
+                EnableWindow(g_hBtnSelect, FALSE);
+                SetWindowTextW(g_hEditLog, L"");
+                std::thread(DiagnosticWorkerThread).detach();
+            }
+        }
+        return 0;
+
+    case WM_LOG_MESSAGE:
+        if (lParam == 0 && wParam == 1) {
+            // Completion signal
+            EnableWindow(g_hBtnStart, TRUE);
+            EnableWindow(g_hBtnDetect, TRUE);
+            EnableWindow(g_hBtnSelect, TRUE);
+        } else if (lParam != 0) {
+            // Log message
+            wchar_t* wstr = (wchar_t*)lParam;
+            AppendLog(wstr);
+            free(wstr);
+        }
+        return 0;
+
+    case WM_SIZE: {
+        int w = LOWORD(lParam);
+        int h = HIWORD(lParam);
+        int margin = 10;
+        int btnH = 32;
+        int editH = 24;
+        int btnW = 120;
+
+        // File selection row
+        SetWindowPos(g_hEditFile, nullptr, margin, margin, w - margin*3 - btnW, editH, SWP_NOZORDER);
+        SetWindowPos(g_hBtnSelect, nullptr, w - margin - btnW, margin, btnW, btnH, SWP_NOZORDER);
+
+        // Button row - Start and Detect buttons side by side
+        int startY = margin + editH + margin;
+        int btnSpacing = 10;
+        int btnAreaWidth = w - margin*2;
+        int singleBtnW = (btnAreaWidth - btnSpacing) / 2;
+        SetWindowPos(g_hBtnStart, nullptr, margin, startY, singleBtnW, btnH, SWP_NOZORDER);
+        SetWindowPos(g_hBtnDetect, nullptr, margin + singleBtnW + btnSpacing, startY, singleBtnW, btnH, SWP_NOZORDER);
+
+        // Log edit box
+        int logY = startY + btnH + margin;
+        SetWindowPos(g_hEditLog, nullptr, margin, logY,
+                     w - margin*2, h - logY - margin, SWP_NOZORDER);
         return 0;
     }
 
-    // Step 5: Apply preemptive protection
-    printf("[*] Step 5: Applying preemptive protection...\n\n");
-    bool success = reaper.PreemptiveProtect(mmioBase, deviceId);
+    case WM_DESTROY:
+        if (g_hFont) DeleteObject(g_hFont);
+        PostQuitMessage(0);
+        return 0;
 
-    // Step 6: Verify result
-    printf("[*] Step 6: Final verification...\n\n");
-    reaper.ScanDeviceTable(deviceTableBase);
-
-    // Cleanup
-    reaper.Close();
-
-    printf("\n");
-    printf("============================================================\n");
-    if (success) {
-        printf("  SUCCESS: Preemptive protection applied!\n");
-        printf("  \n");
-        printf("  IMPORTANT: Start the game NOW while protection is active.\n");
-        printf("  The anti-cheat should see device 0x%04X as already protected.\n", deviceId);
-    } else {
-        printf("  FAILED: Could not apply protection.\n");
-        printf("  Check the error messages above for details.\n");
+    default:
+        return DefWindowProc(hWnd, msg, wParam, lParam);
     }
-    printf("============================================================\n");
-    printf("\n");
+}
 
-    printf("Press Enter to exit...");
-    getchar();
 
-    return success ? 0 : 1;
+//-----------------------------------------------------------------------------
+// WinMain
+//-----------------------------------------------------------------------------
+
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
+                    PWSTR pCmdLine, int nCmdShow) {
+
+    // Init common controls
+    INITCOMMONCONTROLSEX icex = { sizeof(icex), ICC_STANDARD_CLASSES };
+    InitCommonControlsEx(&icex);
+
+    // Register window class
+    WNDCLASSEX wc = {0};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInstance;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.lpszClassName = CLASS_NAME;
+    wc.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON));
+    wc.hIconSm = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON));
+    RegisterClassEx(&wc);
+
+    // Create main window
+    g_hWnd = CreateWindowEx(
+        0, CLASS_NAME, APP_TITLE,
+        WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT, CW_USEDEFAULT, 600, 500,
+        nullptr, nullptr, hInstance, nullptr
+    );
+
+    if (!g_hWnd) return 1;
+
+    // Create font
+    g_hFont = CreateFont(16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+
+    // Create file path edit box
+    g_hEditFile = CreateWindowEx(
+        WS_EX_CLIENTEDGE,
+        L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | ES_READONLY | ES_AUTOHSCROLL,
+        0, 0, 0, 0,
+        g_hWnd, (HMENU)IDC_EDIT_FILE, hInstance, nullptr
+    );
+    SendMessage(g_hEditFile, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+
+    // Create Select button
+    g_hBtnSelect = CreateWindow(
+        L"BUTTON", L"选择主机文件",
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        0, 0, 0, 0,
+        g_hWnd, (HMENU)IDC_BTN_SELECT, hInstance, nullptr
+    );
+    SendMessage(g_hBtnSelect, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+
+    // Create Start button (initially disabled)
+    g_hBtnStart = CreateWindow(
+        L"BUTTON", L"开始",
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_DISABLED,
+        0, 0, 0, 0,
+        g_hWnd, (HMENU)IDC_BTN_START, hInstance, nullptr
+    );
+    SendMessage(g_hBtnStart, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+
+    // Create Detect button (initially disabled)
+    g_hBtnDetect = CreateWindow(
+        L"BUTTON", L"诊断",
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_DISABLED,
+        0, 0, 0, 0,
+        g_hWnd, (HMENU)IDC_BTN_DETECT, hInstance, nullptr
+    );
+    SendMessage(g_hBtnDetect, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+
+    // Create log edit box
+    g_hEditLog = CreateWindowEx(
+        WS_EX_CLIENTEDGE,
+        L"EDIT", L"请选择主机文件\r\n",
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+        0, 0, 0, 0,
+        g_hWnd, (HMENU)IDC_EDIT_LOG, hInstance, nullptr
+    );
+    SendMessage(g_hEditLog, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+
+    // Show window
+    ShowWindow(g_hWnd, nCmdShow);
+    UpdateWindow(g_hWnd);
+
+    // Trigger initial resize
+    RECT rc;
+    GetClientRect(g_hWnd, &rc);
+    SendMessage(g_hWnd, WM_SIZE, 0, MAKELPARAM(rc.right, rc.bottom));
+
+    // Message loop
+    MSG msg;
+    while (GetMessage(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);
+    }
+
+    return (int)msg.wParam;
 }

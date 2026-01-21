@@ -137,6 +137,116 @@ struct ACPI_RSDP {
 };
 
 //-----------------------------------------------------------------------------
+// Intel VT-d MMIO Register Structures (Intel VT-d Specification)
+//-----------------------------------------------------------------------------
+
+// Intel VT-d MMIO Register Offsets
+namespace INTEL_VTD_MMIO {
+    constexpr uint32_t VER_REG           = 0x00;   // Version Register
+    constexpr uint32_t CAP_REG           = 0x08;   // Capability Register
+    constexpr uint32_t ECAP_REG          = 0x10;   // Extended Capability Register
+    constexpr uint32_t GCMD_REG          = 0x18;   // Global Command Register
+    constexpr uint32_t GSTS_REG          = 0x1C;   // Global Status Register
+    constexpr uint32_t RTADDR_REG        = 0x20;   // Root Table Address Register
+    constexpr uint32_t CCMD_REG          = 0x28;   // Context Command Register
+    constexpr uint32_t FSTS_REG          = 0x34;   // Fault Status Register
+    constexpr uint32_t FECTL_REG         = 0x38;   // Fault Event Control Register
+    constexpr uint32_t FEDATA_REG        = 0x3C;   // Fault Event Data Register
+    constexpr uint32_t FEADDR_REG        = 0x40;   // Fault Event Address Register
+    constexpr uint32_t FEUADDR_REG       = 0x44;   // Fault Event Upper Address Register
+    constexpr uint32_t IQH_REG           = 0x80;   // Invalidation Queue Head Register
+    constexpr uint32_t IQT_REG           = 0x88;   // Invalidation Queue Tail Register
+    constexpr uint32_t IQA_REG           = 0x90;   // Invalidation Queue Address Register
+}
+
+// Intel VT-d Global Command Register bits
+namespace INTEL_VTD_GCMD {
+    constexpr uint32_t TE   = (1 << 31);  // Translation Enable
+    constexpr uint32_t SRTP = (1 << 30);  // Set Root Table Pointer
+    constexpr uint32_t SFL  = (1 << 29);  // Set Fault Log
+    constexpr uint32_t EAFL = (1 << 28);  // Enable Advanced Fault Logging
+    constexpr uint32_t WBF  = (1 << 27);  // Write Buffer Flush
+    constexpr uint32_t QIE  = (1 << 26);  // Queued Invalidation Enable
+    constexpr uint32_t IRE  = (1 << 25);  // Interrupt Remapping Enable
+}
+
+// Intel VT-d Root Table Entry (128 bits / 16 bytes)
+struct INTEL_ROOT_TABLE_ENTRY {
+    uint64_t lo;  // Lower 64 bits - Context Table Pointer
+    uint64_t hi;  // Upper 64 bits - Reserved
+
+    bool IsPresent() const { return (lo & 0x1) != 0; }
+    uint64_t GetContextTablePtr() const { return lo & 0x000FFFFFFFFFF000ULL; }
+};
+
+// Intel VT-d Context Table Entry (128 bits / 16 bytes)
+struct INTEL_CONTEXT_TABLE_ENTRY {
+    uint64_t lo;  // Lower 64 bits
+    uint64_t hi;  // Upper 64 bits
+
+    // Lo bits:
+    //   [0]     Present
+    //   [1]     Fault Processing Disable
+    //   [3:2]   Translation Type (0=untranslated, 1=translate all, 2=pass-through)
+    //   [11:4]  Reserved
+    //   [51:12] Second Level Page Table Pointer
+    //   [63:52] Reserved / Address Width
+
+    bool IsPresent() const { return (lo & 0x1) != 0; }
+    int GetTranslationType() const { return (lo >> 2) & 0x3; }
+    uint64_t GetPageTablePtr() const { return lo & 0x000FFFFFFFFFF000ULL; }
+    int GetAddressWidth() const { return (hi >> 0) & 0x7; }  // AGAW from hi
+    uint16_t GetDomainId() const { return (hi >> 8) & 0xFFFF; }
+};
+
+// Intel VT-d Page Table Entry (64 bits)
+// Intel format:
+//   [0]     Read (R)
+//   [1]     Write (W)
+//   [6:2]   Reserved
+//   [7]     Super Page (for large pages)
+//   [11:8]  Reserved
+//   [51:12] Address
+//   [63:52] Reserved
+struct INTEL_PAGE_TABLE_ENTRY {
+    uint64_t value;
+
+    bool IsPresent() const { return (value & 0x1) != 0; }  // R bit
+    bool IsReadable() const { return (value & 0x1) != 0; }  // Bit 0: R
+    bool IsWritable() const { return (value & 0x2) != 0; }  // Bit 1: W
+    bool IsSuperPage() const { return (value & 0x80) != 0; } // Bit 7
+    uint64_t GetAddress() const { return value & 0x000FFFFFFFFFF000ULL; }
+};
+
+// DMAR Table Header (DMA Remapping Reporting Structure)
+struct DMAR_HEADER {
+    ACPI_TABLE_HEADER Header;
+    uint8_t  HostAddressWidth;  // Host Address Width
+    uint8_t  Flags;
+    uint8_t  Reserved[10];
+};
+
+// DMAR Remapping Structure Types
+enum class DmarStructType : uint16_t {
+    DRHD = 0x0000,  // DMA Remapping Hardware Unit Definition
+    RMRR = 0x0001,  // Reserved Memory Region Reporting
+    ATSR = 0x0002,  // Root Port ATS Capability Reporting
+    RHSA = 0x0003,  // Remapping Hardware Static Affinity
+    ANDD = 0x0004,  // ACPI Name-space Device Declaration
+};
+
+// DRHD Structure (DMA Remapping Hardware Unit Definition)
+struct DMAR_DRHD {
+    uint16_t Type;           // 0x0000 for DRHD
+    uint16_t Length;
+    uint8_t  Flags;          // Bit 0: INCLUDE_PCI_ALL
+    uint8_t  Reserved;
+    uint16_t Segment;        // PCI Segment Number
+    uint64_t RegisterBase;   // MMIO Base Address
+    // Followed by Device Scope structures
+};
+
+//-----------------------------------------------------------------------------
 // AMD IOMMU MMIO Register Structures (AMD IOMMU Specification)
 //-----------------------------------------------------------------------------
 
@@ -264,6 +374,7 @@ public:
         uint64_t minAddr = DEFAULT_START_ADDR;
         uint64_t maxAddr = RAM_SIZE;
         CpuType cpuType = CpuType::Auto;
+        uint64_t ramSizeGB = 64;  // RAM size in GB (from device.info)
     };
 
     // Result of table search
@@ -287,6 +398,10 @@ public:
     // Set configuration
     void SetConfig(const Config& config) { m_config = config; }
     const Config& GetConfig() const { return m_config; }
+    CpuType GetDetectedCpuType() const { return m_detectedCpuType; }
+
+    // Common IOMMU Functions (auto-dispatch to AMD/Intel based on detected CPU)
+    uint64_t FindIommuMmioBase();
 
     // Main operations
     uint64_t SearchForEfiTable(int maxAttempts = 3);
@@ -333,6 +448,24 @@ public:
     uint64_t FindMcfgBase();
     static const char* GetPciClassDescription(uint8_t classCode, uint8_t subclass);
 
+    // Intel VT-d specific functions
+    uint64_t FindIntelVtdMmioBase();
+    uint64_t BuildIntelIdentityPageTables(uint64_t baseAddr);
+    bool IntelPreemptiveProtect(uint64_t mmioBase, uint16_t deviceId);
+    bool IntelScanRootTable(uint64_t rootTableBase);
+    bool ReadRootTableEntry(uint64_t rootTableBase, uint8_t bus, INTEL_ROOT_TABLE_ENTRY& rte);
+    bool WriteRootTableEntry(uint64_t rootTableBase, uint8_t bus, const INTEL_ROOT_TABLE_ENTRY& rte);
+    bool ReadContextTableEntry(uint64_t contextTableBase, uint8_t devfn, INTEL_CONTEXT_TABLE_ENTRY& cte);
+    bool WriteContextTableEntry(uint64_t contextTableBase, uint8_t devfn, const INTEL_CONTEXT_TABLE_ENTRY& cte);
+    bool AnalyzeIntelPageTableRanges(uint64_t pageTableRoot, int level);
+
+    // AMD IOMMU specific functions
+    uint64_t FindAmdIommuMmioBase();
+    uint64_t BuildAmdIdentityPageTables(uint64_t baseAddr);
+    bool AmdPreemptiveProtect(uint64_t mmioBase, uint16_t deviceId);
+    bool AmdScanDeviceTable(uint64_t deviceTableBase);
+    bool AnalyzeAmdPageTableRanges(uint64_t pageTableRoot, int pagingMode);
+
     // Full scan and neutralize
     bool Run();
 
@@ -360,6 +493,8 @@ private:
 private:
     HANDLE m_hLC = nullptr;
     Config m_config;
+    CpuType m_detectedCpuType = CpuType::Auto;
+    uint64_t m_iommuTableAddr = 0;  // IVRS or DMAR address
     std::set<uint64_t> m_seenCandidates;
 };
 

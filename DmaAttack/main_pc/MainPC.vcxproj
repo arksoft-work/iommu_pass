@@ -98,6 +98,7 @@
     <ClCompile Include="main.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="AllowedDevices.h" />
     <ClInclude Include="FileEncryption.h" />
     <ClInclude Include="resource.h" />
   </ItemGroup>

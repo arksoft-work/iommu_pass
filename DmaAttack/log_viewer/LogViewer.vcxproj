@@ -93,6 +93,13 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="FileEncryption.h" />
+    <ClInclude Include="resource.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="LogViewer.rc" />
+  </ItemGroup>
+  <ItemGroup>
+    <Image Include="jd6.ico" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets" />
