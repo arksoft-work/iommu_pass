@@ -1200,3 +1200,199 @@ bool DMAReaper::DiagnosticScan(uint64_t mmioBase, uint16_t targetDeviceId, Diagn
         return false;
     }
 }
+
+
+//-----------------------------------------------------------------------------
+// Auto-Detect DMA Device
+//-----------------------------------------------------------------------------
+
+bool DMAReaper::AutoDetectDmaDevice(uint64_t mmioBase, AutoDetectResult* result) {
+    LogVerbose("============================================================\n");
+    LogVerbose("  AUTO-DETECT DMA DEVICE\n");
+    LogVerbose("============================================================\n\n");
+    LogVerbose("[*] This will test each PCI device by temporarily blocking its DMA.\n");
+    LogVerbose("[*] The device that blocks our own DMA read is our DMA board.\n\n");
+
+    if (result) {
+        result->found = false;
+        result->deviceId = 0;
+        result->bus = 0;
+        result->device = 0;
+        result->function = 0;
+    }
+
+    // Get device table base
+    uint32_t devTableLow = ReadU32(mmioBase + AMD_IOMMU_MMIO::DEV_TABLE_BASE_LOW);
+    uint32_t devTableHigh = ReadU32(mmioBase + AMD_IOMMU_MMIO::DEV_TABLE_BASE_HIGH);
+    uint64_t deviceTableBase = ((uint64_t)devTableHigh << 32) | (devTableLow & 0xFFFFF000);
+
+    LogVerbose("[*] Device Table Base: 0x%016llX\n", deviceTableBase);
+    LogVerbose("[*] MMIO Base: 0x%016llX\n\n", mmioBase);
+
+    // Find memory for restrictive page tables (blocks all access)
+    uint64_t tableMemory = FindUnusedPhysicalMemory();
+    if (tableMemory == 0) {
+        LogVerbose("[-] Failed to find memory for page tables\n");
+        return false;
+    }
+    LogVerbose("[+] Page table memory at: 0x%016llX\n\n", tableMemory);
+
+    // Build a RESTRICTIVE page table (NO access to any memory)
+    // We'll create an empty PML4 - all entries are 0 = no access
+    LogVerbose("[*] Building restrictive page tables (no access)...\n");
+
+    // Write zeros to the page table region (PML4 with all entries = 0)
+    uint8_t zeroPage[PAGE_SIZE] = {0};
+    if (!WriteBytes(tableMemory, PAGE_SIZE, zeroPage)) {
+        LogVerbose("[-] Failed to write restrictive page tables\n");
+        return false;
+    }
+    uint64_t restrictivePageTableRoot = tableMemory;
+    LogVerbose("[+] Restrictive PML4 at: 0x%016llX (all zeros = no access)\n\n", restrictivePageTableRoot);
+
+    // Test memory location - use a known readable address
+    const uint64_t TEST_ADDR = 0x1000;  // Low memory, always present
+    uint8_t testData[8];
+
+    // Verify we can read before starting
+    if (!ReadBytes(TEST_ADDR, sizeof(testData), testData)) {
+        LogVerbose("[-] Cannot read test address 0x%llX - DMA not working!\n", TEST_ADDR);
+        return false;
+    }
+    LogVerbose("[+] DMA read verified OK at address 0x%llX\n\n", TEST_ADDR);
+
+    // Phase 1: Quick scan - Bus 1-15, Device 0, Function 0
+    LogVerbose("============================================================\n");
+    LogVerbose("  Phase 1: Quick Scan (Bus 1-15, Dev 0, Func 0)\n");
+    LogVerbose("============================================================\n\n");
+
+    for (int bus = 1; bus <= 15; bus++) {
+        uint16_t deviceId = (uint16_t)(bus << 8);  // Device 0, Function 0
+
+        LogVerbose("[*] Testing device 0x%04X (Bus %d, Dev 0, Func 0)...\n", deviceId, bus);
+
+        // Read original DTE
+        AMD_DEVICE_TABLE_ENTRY originalDte;
+        if (!ReadDeviceTableEntry(deviceTableBase, deviceId, originalDte)) {
+            LogVerbose("    [-] Cannot read DTE, skipping\n");
+            continue;
+        }
+
+        // Create modified DTE with restrictive page tables
+        AMD_DEVICE_TABLE_ENTRY restrictiveDte;
+        restrictiveDte.qword0 = 0;
+        restrictiveDte.qword1 = 0;
+        restrictiveDte.qword2 = 0;
+        restrictiveDte.qword3 = 0;
+
+        // Set up DTE: Valid=1, TV=1, PagingMode=4 (4-level), PageTableRoot=restrictive
+        // Bits: V=1, TV=1, PM[11:9]=4, IR=0, IW=0 (no read/write permission)
+        restrictiveDte.qword0 = 0x1 | 0x2 | (4ULL << 9);  // V=1, TV=1, Mode=4
+        restrictiveDte.qword0 |= (restrictivePageTableRoot & 0x000FFFFFFFFFF000ULL);  // Page table root
+        // NO IR/IW bits set = no read/write permission
+
+        // Write restrictive DTE
+        if (!WriteDeviceTableEntry(deviceTableBase, deviceId, restrictiveDte)) {
+            LogVerbose("    [-] Cannot write DTE, skipping\n");
+            continue;
+        }
+
+        // Small delay for IOMMU to update
+        Sleep(10);
+
+        // Try to read memory - if this fails, we found our device!
+        bool canStillRead = ReadBytes(TEST_ADDR, sizeof(testData), testData);
+
+        // RESTORE original DTE immediately
+        WriteDeviceTableEntry(deviceTableBase, deviceId, originalDte);
+        Sleep(5);
+
+        if (!canStillRead) {
+            // FOUND IT! This is our DMA device
+            LogVerbose("\n[+] *** FOUND DMA DEVICE! ***\n");
+            LogVerbose("[+] Device ID: 0x%04X\n", deviceId);
+            LogVerbose("[+] Bus: %d, Device: 0, Function: 0\n\n", bus);
+
+            if (result) {
+                result->found = true;
+                result->deviceId = deviceId;
+                result->bus = (uint8_t)bus;
+                result->device = 0;
+                result->function = 0;
+            }
+
+            return true;
+        }
+
+        LogVerbose("    [.] Not our device (DMA still works)\n");
+    }
+
+    // Phase 2: Extended scan - Bus 1-31, all devices
+    LogVerbose("\n============================================================\n");
+    LogVerbose("  Phase 2: Extended Scan (Bus 1-31, Dev 0-31, Func 0)\n");
+    LogVerbose("============================================================\n\n");
+
+    for (int bus = 1; bus <= 31; bus++) {
+        for (int dev = 0; dev <= 31; dev++) {
+            // Skip devices already tested in Phase 1
+            if (bus <= 15 && dev == 0) continue;
+
+            uint16_t deviceId = (uint16_t)((bus << 8) | (dev << 3));
+
+            LogVerbose("[*] Testing 0x%04X (Bus %d, Dev %d)...", deviceId, bus, dev);
+
+            // Read original DTE
+            AMD_DEVICE_TABLE_ENTRY originalDte;
+            if (!ReadDeviceTableEntry(deviceTableBase, deviceId, originalDte)) {
+                LogVerbose(" skip\n");
+                continue;
+            }
+
+            // Create restrictive DTE
+            AMD_DEVICE_TABLE_ENTRY restrictiveDte;
+            restrictiveDte.qword0 = 0x1 | 0x2 | (4ULL << 9);
+            restrictiveDte.qword0 |= (restrictivePageTableRoot & 0x000FFFFFFFFFF000ULL);
+            restrictiveDte.qword1 = 0;
+            restrictiveDte.qword2 = 0;
+            restrictiveDte.qword3 = 0;
+
+            // Write restrictive DTE
+            if (!WriteDeviceTableEntry(deviceTableBase, deviceId, restrictiveDte)) {
+                LogVerbose(" skip\n");
+                continue;
+            }
+
+            Sleep(10);
+
+            // Try to read
+            bool canStillRead = ReadBytes(TEST_ADDR, sizeof(testData), testData);
+
+            // Restore immediately
+            WriteDeviceTableEntry(deviceTableBase, deviceId, originalDte);
+            Sleep(5);
+
+            if (!canStillRead) {
+                LogVerbose("\n\n[+] *** FOUND DMA DEVICE! ***\n");
+                LogVerbose("[+] Device ID: 0x%04X\n", deviceId);
+                LogVerbose("[+] Bus: %d, Device: %d, Function: 0\n\n", bus, dev);
+
+                if (result) {
+                    result->found = true;
+                    result->deviceId = deviceId;
+                    result->bus = (uint8_t)bus;
+                    result->device = (uint8_t)dev;
+                    result->function = 0;
+                }
+
+                return true;
+            }
+
+            LogVerbose(" no\n");
+        }
+    }
+
+    LogVerbose("\n[-] DMA device not found in scanned range.\n");
+    LogVerbose("[!] Try checking higher bus numbers or different PCI segment.\n");
+
+    return false;
+}

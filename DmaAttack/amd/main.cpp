@@ -30,6 +30,7 @@
 #define IDC_EDIT_FILE    1002
 #define IDC_BTN_START    1003
 #define IDC_BTN_DETECT   1005
+#define IDC_BTN_AUTODETECT 1006
 #define IDC_EDIT_LOG     1004
 #define WM_LOG_MESSAGE   (WM_USER + 1)
 
@@ -45,6 +46,7 @@ static HWND g_hBtnSelect = nullptr;
 static HWND g_hEditFile = nullptr;
 static HWND g_hBtnStart = nullptr;
 static HWND g_hBtnDetect = nullptr;
+static HWND g_hBtnAutoDetect = nullptr;
 static HWND g_hEditLog = nullptr;
 static HFONT g_hFont = nullptr;
 static std::string g_logBuffer;  // In-memory log buffer (no temp file on disk)
@@ -381,6 +383,111 @@ static void DiagnosticWorkerThread() {
     PostMessage(g_hWnd, WM_LOG_MESSAGE, 1, 0);
 }
 
+static void AutoDetectWorkerThread() {
+    // Clear log buffer and start fresh (all logging in memory)
+    {
+        std::lock_guard<std::mutex> lock(g_logMutex);
+        g_logBuffer.clear();
+    }
+
+    // Write header
+    LogToFile("############################################################\n");
+    LogToFile("##                                                        ##\n");
+    LogToFile("##              AUTO-DETECT DMA DEVICE                    ##\n");
+    LogToFile("##                                                        ##\n");
+    LogToFile("##  This will scan PCI devices to find your DMA board    ##\n");
+    LogToFile("##                                                        ##\n");
+    LogToFile("############################################################\n\n");
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char logMsg[512];
+    snprintf(logMsg, sizeof(logMsg), "[*] Start Time: %04d-%02d-%02d %02d:%02d:%02d\n\n",
+             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    LogToFile(logMsg);
+
+    LogToUI(L"正在自动检测DMA设备...\r\n");
+
+    // Initialize DMA
+    DMAReaper reaper;
+    DMAReaper::Config config;
+    config.verbose = true;
+    config.cpuType = DMAReaper::CpuType::AMD;
+    config.ramSizeGB = 64;  // Default, we don't need main PC info for auto-detect
+    reaper.SetConfig(config);
+    reaper.SetLogCallback(OnLogMessage, nullptr);
+
+    LogToFile("[*] Initializing DMA connection...\n");
+
+    if (!reaper.Initialize("fpga", nullptr)) {
+        LogToFile("[-] ERROR: Failed to connect to DMA device\n");
+        LogToUI(L"连接失败\r\n");
+        EncryptAndSaveLog();
+        g_running = false;
+        PostMessage(g_hWnd, WM_LOG_MESSAGE, 1, 0);
+        return;
+    }
+
+    LogToFile("[+] DMA device connected successfully\n\n");
+
+    // Find IOMMU
+    LogToFile("[*] Searching for IOMMU...\n");
+    uint64_t mmioBase = reaper.FindIommuMmioBase();
+    if (mmioBase == 0) {
+        LogToFile("[-] ERROR: IOMMU not found\n");
+        LogToUI(L"未找到IOMMU\r\n");
+        reaper.Close();
+        EncryptAndSaveLog();
+        g_running = false;
+        PostMessage(g_hWnd, WM_LOG_MESSAGE, 1, 0);
+        return;
+    }
+
+    snprintf(logMsg, sizeof(logMsg), "[+] IOMMU found at MMIO base: 0x%016llX\n\n",
+             (unsigned long long)mmioBase);
+    LogToFile(logMsg);
+
+    // Run auto-detect
+    LogToFile("############################################################\n");
+    LogToFile("##  Starting DMA Device Auto-Detection                    ##\n");
+    LogToFile("############################################################\n\n");
+
+    DMAReaper::AutoDetectResult detectResult;
+    bool success = reaper.AutoDetectDmaDevice(mmioBase, &detectResult);
+
+    reaper.Close();
+    LogToFile("\n[*] DMA device connection closed\n\n");
+
+    if (success && detectResult.found) {
+        LogToFile("############################################################\n");
+        LogToFile("##  AUTO-DETECT COMPLETE - DEVICE FOUND!                  ##\n");
+        LogToFile("############################################################\n");
+        snprintf(logMsg, sizeof(logMsg),
+            "[+] DMA Device: Bus %d, Device %d, Function %d\n",
+            detectResult.bus, detectResult.device, detectResult.function);
+        LogToFile(logMsg);
+        snprintf(logMsg, sizeof(logMsg), "[+] Device ID: 0x%04X\n", detectResult.deviceId);
+        LogToFile(logMsg);
+
+        // Show result on UI
+        wchar_t uiMsg[256];
+        swprintf(uiMsg, 256, L"找到DMA设备!\r\nBus: %d, Device: %d, Function: %d\r\nID: 0x%04X\r\n",
+                 detectResult.bus, detectResult.device, detectResult.function, detectResult.deviceId);
+        LogToUI(uiMsg);
+    } else {
+        LogToFile("############################################################\n");
+        LogToFile("##  AUTO-DETECT FAILED - DEVICE NOT FOUND                 ##\n");
+        LogToFile("############################################################\n");
+        LogToUI(L"未找到DMA设备\r\n");
+    }
+
+    // Encrypt and save log from memory buffer
+    EncryptAndSaveLog();
+
+    g_running = false;
+    PostMessage(g_hWnd, WM_LOG_MESSAGE, 1, 0);
+}
+
 static void WorkerThread() {
     // Clear log buffer and start fresh (all logging in memory)
     {
@@ -580,6 +687,8 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                     EnableWindow(g_hBtnDetect, FALSE);
                     SetWindowTextW(g_hEditLog, L"文件加载失败\r\n");
                 }
+                // Auto-detect is always enabled (doesn't need config)
+                EnableWindow(g_hBtnAutoDetect, TRUE);
             }
         }
         else if (LOWORD(wParam) == IDC_BTN_START && HIWORD(wParam) == BN_CLICKED) {
@@ -587,6 +696,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                 g_running = true;
                 EnableWindow(g_hBtnStart, FALSE);
                 EnableWindow(g_hBtnDetect, FALSE);
+                EnableWindow(g_hBtnAutoDetect, FALSE);
                 EnableWindow(g_hBtnSelect, FALSE);
                 SetWindowTextW(g_hEditLog, L"");
                 std::thread(WorkerThread).detach();
@@ -597,9 +707,22 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                 g_running = true;
                 EnableWindow(g_hBtnStart, FALSE);
                 EnableWindow(g_hBtnDetect, FALSE);
+                EnableWindow(g_hBtnAutoDetect, FALSE);
                 EnableWindow(g_hBtnSelect, FALSE);
                 SetWindowTextW(g_hEditLog, L"");
                 std::thread(DiagnosticWorkerThread).detach();
+            }
+        }
+        else if (LOWORD(wParam) == IDC_BTN_AUTODETECT && HIWORD(wParam) == BN_CLICKED) {
+            // Auto-detect doesn't require device config - it finds the device
+            if (!g_running) {
+                g_running = true;
+                EnableWindow(g_hBtnStart, FALSE);
+                EnableWindow(g_hBtnDetect, FALSE);
+                EnableWindow(g_hBtnAutoDetect, FALSE);
+                EnableWindow(g_hBtnSelect, FALSE);
+                SetWindowTextW(g_hEditLog, L"");
+                std::thread(AutoDetectWorkerThread).detach();
             }
         }
         return 0;
@@ -607,8 +730,9 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_LOG_MESSAGE:
         if (lParam == 0 && wParam == 1) {
             // Completion signal
-            EnableWindow(g_hBtnStart, TRUE);
-            EnableWindow(g_hBtnDetect, TRUE);
+            EnableWindow(g_hBtnStart, g_deviceConfig.valid ? TRUE : FALSE);
+            EnableWindow(g_hBtnDetect, g_deviceConfig.valid ? TRUE : FALSE);
+            EnableWindow(g_hBtnAutoDetect, TRUE);  // Always enable auto-detect
             EnableWindow(g_hBtnSelect, TRUE);
         } else if (lParam != 0) {
             // Log message
@@ -630,13 +754,14 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         SetWindowPos(g_hEditFile, nullptr, margin, margin, w - margin*3 - btnW, editH, SWP_NOZORDER);
         SetWindowPos(g_hBtnSelect, nullptr, w - margin - btnW, margin, btnW, btnH, SWP_NOZORDER);
 
-        // Button row - Start and Detect buttons side by side
+        // Button row - Start, Detect, and AutoDetect buttons (3 buttons)
         int startY = margin + editH + margin;
         int btnSpacing = 10;
         int btnAreaWidth = w - margin*2;
-        int singleBtnW = (btnAreaWidth - btnSpacing) / 2;
+        int singleBtnW = (btnAreaWidth - btnSpacing*2) / 3;
         SetWindowPos(g_hBtnStart, nullptr, margin, startY, singleBtnW, btnH, SWP_NOZORDER);
         SetWindowPos(g_hBtnDetect, nullptr, margin + singleBtnW + btnSpacing, startY, singleBtnW, btnH, SWP_NOZORDER);
+        SetWindowPos(g_hBtnAutoDetect, nullptr, margin + (singleBtnW + btnSpacing)*2, startY, singleBtnW, btnH, SWP_NOZORDER);
 
         // Log edit box
         int logY = startY + btnH + margin;
@@ -731,6 +856,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         g_hWnd, (HMENU)IDC_BTN_DETECT, hInstance, nullptr
     );
     SendMessage(g_hBtnDetect, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+
+    // Create Auto-Detect button (initially enabled - doesn't need config file)
+    g_hBtnAutoDetect = CreateWindow(
+        L"BUTTON", L"自动检测",
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        0, 0, 0, 0,
+        g_hWnd, (HMENU)IDC_BTN_AUTODETECT, hInstance, nullptr
+    );
+    SendMessage(g_hBtnAutoDetect, WM_SETFONT, (WPARAM)g_hFont, TRUE);
 
     // Create log edit box
     g_hEditLog = CreateWindowEx(

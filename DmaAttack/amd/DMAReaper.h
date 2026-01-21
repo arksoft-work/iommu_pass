@@ -308,6 +308,20 @@ public:
     // Diagnostic mode - read-only, no modifications
     bool DiagnosticScan(uint64_t mmioBase, uint16_t targetDeviceId, DiagnosticResult* result = nullptr);
 
+    // Auto-detection result structure
+    struct AutoDetectResult {
+        bool found = false;             // DMA device was found
+        uint16_t deviceId = 0;          // Device ID (bus << 8 | dev << 3 | func)
+        uint8_t bus = 0;
+        uint8_t device = 0;
+        uint8_t function = 0;
+    };
+
+    // Auto-detect DMA device by self-sabotage test
+    // This will temporarily block each device and test if DMA read still works
+    // The device that blocks our own DMA is our DMA board
+    bool AutoDetectDmaDevice(uint64_t mmioBase, AutoDetectResult* result);
+    
 private:
     // Memory access
     bool ReadBytes(uint64_t addr, size_t size, uint8_t* buffer);
