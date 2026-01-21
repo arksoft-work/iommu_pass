@@ -273,6 +273,7 @@ public:
         uint64_t minAddr = DEFAULT_START_ADDR;
         uint64_t maxAddr = RAM_SIZE;
         CpuType cpuType = CpuType::AMD;
+        uint64_t ramSizeGB = 64;  // RAM size in GB for page table mapping
     };
 
 public:
@@ -297,6 +298,15 @@ public:
     uint64_t GetDeviceTableBase(uint64_t mmioBase);
     bool PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId);
     bool ScanDeviceTable(uint64_t deviceTableBase);
+
+    // Diagnostic result structure
+    struct DiagnosticResult {
+        bool success = false;           // Scan completed successfully
+        bool targetIsPassthrough = false; // Target device has full memory access (passthrough/no restriction)
+    };
+
+    // Diagnostic mode - read-only, no modifications
+    bool DiagnosticScan(uint64_t mmioBase, uint16_t targetDeviceId, DiagnosticResult* result = nullptr);
 
 private:
     // Memory access
