@@ -145,10 +145,12 @@ namespace {
     constexpr uint64_t ADDR_MASK_4K  = 0x000FFFFFFFFFF000ULL;  // 4KB aligned
     constexpr uint64_t ADDR_MASK_2M  = 0x000FFFFFFFE00000ULL;  // 2MB aligned
 
-    // Page table location offset from Device Table
-    // BIOS reserves 2MB for IOMMU structures, but Device Table typically uses only ~few hundred KB
-    // We place page tables at +1MB, still within the 2MB reserved region protected from OS
-    constexpr uint64_t PAGE_TABLE_OFFSET = 0x100000;  // 1MB offset (within 2MB reserved region)
+    // Page table location offset from Device Table Base
+    // BIOS typically reserves 2MB for IOMMU structures
+    // Device Table is at base, page tables placed at +1MB offset
+    // This keeps page tables within the 2MB reserved region, safe from OS allocation
+    constexpr uint64_t PAGE_TABLE_OFFSET = 0x100000;  // 1MB offset
+    constexpr uint64_t RESERVED_REGION_SIZE = 0x200000;  // 2MB reserved region
 }
 
 //=============================================================================
@@ -520,28 +522,29 @@ bool DMAReaper::WriteDeviceTableEntry(uint64_t deviceTableBase, uint16_t deviceI
 uint64_t DMAReaper::FindPageTableLocation(uint64_t deviceTableBase, uint64_t mmioBase) {
     // Place page tables within the BIOS-reserved IOMMU memory region
     //
-    // Memory layout (within reserved region):
-    //   deviceTableBase + 0x000000: Device Table (size depends on BIOS config)
-    //   deviceTableBase + deviceTableSize: Our page tables start here
+    // Memory layout (within 2MB reserved region):
+    //   deviceTableBase + 0x000000: Device Table (up to 1MB typically)
+    //   deviceTableBase + 0x100000: Our page tables start here (+1MB)
+    //   deviceTableBase + 0x200000: End of 2MB reserved region
     //
     // Why this is safe:
-    // 1. BIOS reserves memory for IOMMU structures
-    // 2. We read actual Device Table size from MMIO register
-    // 3. Place page tables immediately after Device Table
+    // 1. BIOS typically reserves 2MB for IOMMU structures
+    // 2. Device Table rarely exceeds 1MB (requires 32K+ devices)
+    // 3. We place page tables at fixed +1MB offset, within reserved region
     // 4. OS marks this entire region as reserved, won't allocate from it
 
     LogVerbose("[*] Calculating page table location...\n");
     LogVerbose("    Device Table Base: 0x%016llX\n", deviceTableBase);
 
-    // Get actual Device Table size from MMIO register
+    // Log Device Table size for reference
     uint64_t deviceTableSize = GetDeviceTableSize(mmioBase);
     LogVerbose("    Device Table Size: 0x%llX bytes (%llu KB)\n", deviceTableSize, deviceTableSize / 1024);
 
-    // Place page tables after Device Table, with 4KB alignment
-    uint64_t pageTableAddr = deviceTableBase + deviceTableSize;
-    pageTableAddr = (pageTableAddr + 0xFFF) & ~0xFFFULL;  // Align to 4KB
+    // Place page tables at fixed +1MB offset, with 4KB alignment
+    uint64_t pageTableAddr = deviceTableBase + PAGE_TABLE_OFFSET;
+    pageTableAddr = (pageTableAddr + 0xFFF) & ~0xFFFULL;  // Ensure 4KB aligned
 
-    LogVerbose("    Page Table Location: 0x%016llX (after Device Table)\n", pageTableAddr);
+    LogVerbose("    Page Table Location: 0x%016llX (+1MB from Device Table Base)\n", pageTableAddr);
 
     // Calculate required size for page tables
     // Structure: PML4 (4KB) + PDPT (4KB) + PD tables (4KB × numGB)
@@ -552,6 +555,16 @@ uint64_t DMAReaper::FindPageTableLocation(uint64_t deviceTableBase, uint64_t mmi
 
     LogVerbose("    Required size: 0x%llX bytes (%d KB) for %d GB RAM\n",
                requiredSize, (int)(requiredSize / 1024), numGbToMap);
+
+    // Verify page tables fit within 2MB reserved region (1MB to 2MB range)
+    uint64_t endAddr = pageTableAddr + requiredSize;
+    uint64_t maxAddr = deviceTableBase + RESERVED_REGION_SIZE;  // 2MB boundary
+    if (endAddr > maxAddr) {
+        LogVerbose("[-] ERROR: Page tables would exceed 2MB reserved region!\n");
+        LogVerbose("    End address: 0x%016llX, Max: 0x%016llX\n", endAddr, maxAddr);
+        return 0;
+    }
+    LogVerbose("    End address: 0x%016llX (within 2MB boundary)\n", endAddr);
 
     // Verify the region is accessible (in reserved memory)
     // Test read at start, middle, and end of the region
@@ -572,9 +585,9 @@ uint64_t DMAReaper::FindPageTableLocation(uint64_t deviceTableBase, uint64_t mmi
     }
     LogVerbose("    Middle address OK\n");
 
-    uint64_t endAddr = pageTableAddr + requiredSize - 8;
-    if (!ReadBytes(endAddr, sizeof(testBuf), testBuf)) {
-        LogVerbose("[-] Cannot read page table end address (0x%016llX)!\n", endAddr);
+    uint64_t testEndAddr = pageTableAddr + requiredSize - 8;
+    if (!ReadBytes(testEndAddr, sizeof(testBuf), testBuf)) {
+        LogVerbose("[-] Cannot read page table end address (0x%016llX)!\n", testEndAddr);
         return 0;
     }
     LogVerbose("    End address OK\n");

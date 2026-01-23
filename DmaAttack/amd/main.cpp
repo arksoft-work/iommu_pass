@@ -38,15 +38,20 @@
 #define IDC_EDIT_FILE       1002
 #define IDC_BTN_DETECT      1003  // 检测可行性 (auto-detect)
 #define IDC_BTN_START       1004  // 开始操作
+#define IDC_BTN_DIAGNOSE    1005  // 诊断
 #define IDC_EDIT_LOG        1006
 #define WM_LOG_MESSAGE      (WM_USER + 1)
 #define WM_OPERATION_DONE   (WM_USER + 2)
+#define WM_DIAG_PROGRESS    (WM_USER + 3)  // Diagnosis progress update
 
 // Operation result types
 #define OP_DETECT_SUCCESS   1
 #define OP_DETECT_FAILED    2
 #define OP_START_SUCCESS    3
 #define OP_START_FAILED     4
+#define OP_DIAGNOSE_SUCCESS 5
+#define OP_DIAGNOSE_FAILED  6
+#define OP_DIAGNOSE_CANCELLED 7
 
 static const wchar_t* APP_VERSION = L"1.0.0.1";
 static const wchar_t* APP_TITLE = L"HDC - 副机 v1.0.0.1";
@@ -61,12 +66,21 @@ static HWND g_hBtnSelect = nullptr;
 static HWND g_hEditFile = nullptr;
 static HWND g_hBtnDetect = nullptr;
 static HWND g_hBtnStart = nullptr;
+static HWND g_hBtnDiagnose = nullptr;
 static HWND g_hEditLog = nullptr;
 static HFONT g_hFont = nullptr;
 static std::string g_logBuffer;
 static std::mutex g_logMutex;
 static bool g_running = false;
 static std::wstring g_deviceFilePath;
+
+// Diagnosis progress dialog
+static HWND g_hDiagDialog = nullptr;
+static HWND g_hDiagProgress = nullptr;
+static HWND g_hDiagText = nullptr;
+static HWND g_hDiagCancel = nullptr;
+static bool g_diagCancelled = false;
+static bool g_operationSucceeded = false;  // Track if 开始操作 succeeded
 
 // Auto-detect result (stored for saving to device.info)
 static DMAReaper::AutoDetectResult g_detectResult;
@@ -298,6 +312,9 @@ static void UpdateButtonStates() {
     // 开始操作: enabled if file loaded, AMD CPU, and PCI info valid
     EnableWindow(g_hBtnStart, hasFile && isAmd && hasPci && !g_running);
 
+    // 诊断: enabled only after 开始操作 succeeded
+    EnableWindow(g_hBtnDiagnose, hasFile && isAmd && hasPci && g_operationSucceeded && !g_running);
+
     // Select button
     EnableWindow(g_hBtnSelect, !g_running);
 }
@@ -461,6 +478,247 @@ static void StartWorkerThread() {
 }
 
 //-----------------------------------------------------------------------------
+// Diagnosis Progress Dialog
+//-----------------------------------------------------------------------------
+
+#define IDC_DIAG_PROGRESS   2001
+#define IDC_DIAG_TEXT       2002
+#define IDC_DIAG_CANCEL     2003
+
+static LRESULT CALLBACK DiagDialogProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_COMMAND:
+        if (LOWORD(wParam) == IDC_DIAG_CANCEL && HIWORD(wParam) == BN_CLICKED) {
+            g_diagCancelled = true;
+            EnableWindow(g_hDiagCancel, FALSE);
+            SetWindowTextW(g_hDiagText, L"正在取消...");
+        }
+        return 0;
+
+    case WM_CLOSE:
+        // Prevent closing via X button - must use cancel
+        g_diagCancelled = true;
+        EnableWindow(g_hDiagCancel, FALSE);
+        SetWindowTextW(g_hDiagText, L"正在取消...");
+        return 0;
+
+    default:
+        return DefWindowProc(hWnd, msg, wParam, lParam);
+    }
+}
+
+static void CreateDiagnosisDialog(HINSTANCE hInstance) {
+    // Register dialog class
+    WNDCLASSEX wcDiag = {0};
+    wcDiag.cbSize = sizeof(wcDiag);
+    wcDiag.style = CS_HREDRAW | CS_VREDRAW;
+    wcDiag.lpfnWndProc = DiagDialogProc;
+    wcDiag.hInstance = hInstance;
+    wcDiag.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wcDiag.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wcDiag.lpszClassName = L"DiagProgressClass";
+    RegisterClassEx(&wcDiag);
+
+    // Create dialog window
+    int dlgW = 400;
+    int dlgH = 120;
+
+    RECT rcMain;
+    GetWindowRect(g_hWnd, &rcMain);
+    int x = rcMain.left + (rcMain.right - rcMain.left - dlgW) / 2;
+    int y = rcMain.top + (rcMain.bottom - rcMain.top - dlgH) / 2;
+
+    g_hDiagDialog = CreateWindowEx(
+        WS_EX_DLGMODALFRAME | WS_EX_TOPMOST,
+        L"DiagProgressClass", L"内存诊断",
+        WS_POPUP | WS_CAPTION | WS_VISIBLE,
+        x, y, dlgW, dlgH,
+        g_hWnd, nullptr, hInstance, nullptr
+    );
+
+    // Progress bar
+    g_hDiagProgress = CreateWindowEx(
+        0, PROGRESS_CLASS, nullptr,
+        WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
+        20, 20, dlgW - 40, 25,
+        g_hDiagDialog, (HMENU)IDC_DIAG_PROGRESS, hInstance, nullptr
+    );
+
+    // Progress text
+    g_hDiagText = CreateWindow(
+        L"STATIC", L"准备中...",
+        WS_CHILD | WS_VISIBLE | SS_CENTER,
+        20, 50, dlgW - 40, 20,
+        g_hDiagDialog, (HMENU)IDC_DIAG_TEXT, hInstance, nullptr
+    );
+    SendMessage(g_hDiagText, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+
+    // Cancel button
+    g_hDiagCancel = CreateWindow(
+        L"BUTTON", L"取消",
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        (dlgW - 80) / 2, 75, 80, 28,
+        g_hDiagDialog, (HMENU)IDC_DIAG_CANCEL, hInstance, nullptr
+    );
+    SendMessage(g_hDiagCancel, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+
+    // Disable main window
+    EnableWindow(g_hWnd, FALSE);
+}
+
+static void CloseDiagnosisDialog() {
+    if (g_hDiagDialog) {
+        EnableWindow(g_hWnd, TRUE);
+        DestroyWindow(g_hDiagDialog);
+        g_hDiagDialog = nullptr;
+        g_hDiagProgress = nullptr;
+        g_hDiagText = nullptr;
+        g_hDiagCancel = nullptr;
+        SetForegroundWindow(g_hWnd);
+    }
+}
+
+//-----------------------------------------------------------------------------
+// Diagnosis Worker Thread
+//-----------------------------------------------------------------------------
+
+struct DiagProgress {
+    uint64_t currentMB;
+    uint64_t totalGB;
+    int percent;
+};
+
+static void DiagnoseWorkerThread() {
+    {
+        std::lock_guard<std::mutex> lock(g_logMutex);
+        g_logBuffer.clear();
+    }
+
+    LogToFile("############################################################\n");
+    LogToFile("##              MEMORY DIAGNOSIS                          ##\n");
+    LogToFile("############################################################\n\n");
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char logMsg[512];
+    snprintf(logMsg, sizeof(logMsg), "[*] Start Time: %04d-%02d-%02d %02d:%02d:%02d\n\n",
+             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    LogToFile(logMsg);
+
+    snprintf(logMsg, sizeof(logMsg), "[*] RAM Size: %llu GB\n", (unsigned long long)g_deviceConfig.ramSizeGB);
+    LogToFile(logMsg);
+    snprintf(logMsg, sizeof(logMsg), "[*] Read granularity: 2 MB\n\n");
+    LogToFile(logMsg);
+
+    DMAReaper reaper;
+    DMAReaper::Config config;
+    config.verbose = true;
+    config.cpuType = DMAReaper::CpuType::AMD;
+    config.ramSizeGB = g_deviceConfig.ramSizeGB;
+    reaper.SetConfig(config);
+    reaper.SetLogCallback(OnLogMessage, nullptr);
+
+    if (!reaper.Initialize("fpga", nullptr)) {
+        LogToFile("[-] ERROR: Failed to connect to DMA device\n");
+        EncryptAndSaveLog();
+        g_running = false;
+        PostMessage(g_hWnd, WM_OPERATION_DONE, OP_DIAGNOSE_FAILED, 0);
+        return;
+    }
+
+    LogToFile("[+] DMA device connected\n\n");
+    LogToFile("[*] Starting memory scan...\n\n");
+
+    const uint64_t CHUNK_SIZE = 2 * 1024 * 1024;  // 2MB
+    uint64_t totalBytes = g_deviceConfig.ramSizeGB * 1024ULL * 1024ULL * 1024ULL;
+    uint64_t totalChunks = totalBytes / CHUNK_SIZE;
+    uint64_t failedRegions = 0;
+    uint64_t failStart = 0;
+    bool inFailRegion = false;
+    uint8_t testBuf[4096];  // Read 4KB at start of each 2MB chunk
+
+    for (uint64_t chunk = 0; chunk < totalChunks; chunk++) {
+        if (g_diagCancelled) {
+            LogToFile("\n[!] Diagnosis cancelled by user\n");
+            break;
+        }
+
+        uint64_t addr = chunk * CHUNK_SIZE;
+        uint64_t currentMB = addr / (1024 * 1024);
+
+        // Update progress every 64 chunks (128MB) or at start
+        if (chunk % 64 == 0 || chunk == 0) {
+            DiagProgress* prog = new DiagProgress;
+            prog->currentMB = currentMB;
+            prog->totalGB = g_deviceConfig.ramSizeGB;
+            prog->percent = (int)((chunk * 100) / totalChunks);
+            PostMessage(g_hWnd, WM_DIAG_PROGRESS, 0, (LPARAM)prog);
+        }
+
+        // Try to read 4KB at start of this 2MB region
+        bool readable = reaper.ReadBytes(addr, sizeof(testBuf), testBuf);
+
+        if (!readable) {
+            if (!inFailRegion) {
+                failStart = addr;
+                inFailRegion = true;
+            }
+        } else {
+            if (inFailRegion) {
+                // End of failed region
+                uint64_t failEnd = addr;
+                snprintf(logMsg, sizeof(logMsg), "[-] Failed region: 0x%016llX - 0x%016llX (%llu MB)\n",
+                         (unsigned long long)failStart,
+                         (unsigned long long)failEnd,
+                         (unsigned long long)((failEnd - failStart) / (1024 * 1024)));
+                LogToFile(logMsg);
+                failedRegions++;
+                inFailRegion = false;
+            }
+        }
+    }
+
+    // Handle last failed region if still in one
+    if (inFailRegion) {
+        uint64_t failEnd = totalBytes;
+        snprintf(logMsg, sizeof(logMsg), "[-] Failed region: 0x%016llX - 0x%016llX (%llu MB)\n",
+                 (unsigned long long)failStart,
+                 (unsigned long long)failEnd,
+                 (unsigned long long)((failEnd - failStart) / (1024 * 1024)));
+        LogToFile(logMsg);
+        failedRegions++;
+    }
+
+    reaper.Close();
+
+    // Summary
+    LogToFile("\n============================================================\n");
+    LogToFile("  DIAGNOSIS SUMMARY\n");
+    LogToFile("============================================================\n");
+    snprintf(logMsg, sizeof(logMsg), "  Total memory scanned: %llu GB\n", (unsigned long long)g_deviceConfig.ramSizeGB);
+    LogToFile(logMsg);
+    snprintf(logMsg, sizeof(logMsg), "  Failed regions: %llu\n", (unsigned long long)failedRegions);
+    LogToFile(logMsg);
+    if (failedRegions == 0) {
+        LogToFile("  Result: ALL MEMORY READABLE\n");
+    } else {
+        LogToFile("  Result: SOME REGIONS FAILED\n");
+    }
+    LogToFile("============================================================\n");
+
+    EncryptAndSaveLog();
+    g_running = false;
+
+    if (g_diagCancelled) {
+        PostMessage(g_hWnd, WM_OPERATION_DONE, OP_DIAGNOSE_CANCELLED, 0);
+    } else if (failedRegions == 0) {
+        PostMessage(g_hWnd, WM_OPERATION_DONE, OP_DIAGNOSE_SUCCESS, 0);
+    } else {
+        PostMessage(g_hWnd, WM_OPERATION_DONE, OP_DIAGNOSE_FAILED, (LPARAM)failedRegions);
+    }
+}
+
+//-----------------------------------------------------------------------------
 // Window Procedure
 //-----------------------------------------------------------------------------
 
@@ -562,6 +820,21 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                 std::thread(StartWorkerThread).detach();
             }
         }
+        else if (LOWORD(wParam) == IDC_BTN_DIAGNOSE && HIWORD(wParam) == BN_CLICKED) {
+            if (!g_running && g_deviceConfig.valid && g_deviceConfig.hasPciInfo() && g_operationSucceeded) {
+                g_running = true;
+                g_diagCancelled = false;
+                UpdateButtonStates();
+                SetWindowTextW(g_hEditLog, L"");
+
+                // Create progress dialog
+                HINSTANCE hInst = (HINSTANCE)GetWindowLongPtr(hWnd, GWLP_HINSTANCE);
+                CreateDiagnosisDialog(hInst);
+
+                // Start worker thread
+                std::thread(DiagnoseWorkerThread).detach();
+            }
+        }
         return 0;
 
     case WM_LOG_MESSAGE:
@@ -569,6 +842,24 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             wchar_t* wstr = (wchar_t*)lParam;
             AppendLog(wstr);
             free(wstr);
+        }
+        return 0;
+
+    case WM_DIAG_PROGRESS:
+        if (lParam != 0) {
+            DiagProgress* prog = (DiagProgress*)lParam;
+            if (g_hDiagProgress && g_hDiagText) {
+                // Update progress bar
+                SendMessage(g_hDiagProgress, PBM_SETPOS, prog->percent, 0);
+
+                // Update text: "1234 MB / 64 GB"
+                wchar_t text[128];
+                swprintf(text, 128, L"%llu MB / %llu GB",
+                         (unsigned long long)prog->currentMB,
+                         (unsigned long long)prog->totalGB);
+                SetWindowTextW(g_hDiagText, text);
+            }
+            delete prog;
         }
         return 0;
 
@@ -609,6 +900,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             break;
 
         case OP_START_SUCCESS:
+            g_operationSucceeded = true;
             MessageBoxW(hWnd, L"操作成功!", L"HDC - 副机", MB_OK | MB_ICONINFORMATION);
             break;
 
@@ -618,6 +910,32 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                 L"HDC - 副机",
                 MB_OK | MB_ICONERROR);
             OpenFileExplorerToLog();
+            break;
+
+        case OP_DIAGNOSE_SUCCESS:
+            CloseDiagnosisDialog();
+            SetWindowTextW(g_hEditLog, L"诊断完成: 所有内存区域可读!\r\n");
+            MessageBoxW(hWnd, L"诊断完成!\n\n所有内存区域均可正常读取。", L"HDC - 副机", MB_OK | MB_ICONINFORMATION);
+            break;
+
+        case OP_DIAGNOSE_FAILED:
+            CloseDiagnosisDialog();
+            {
+                uint64_t failedRegions = (uint64_t)lParam;
+                wchar_t msg[256];
+                swprintf(msg, 256, L"诊断完成，发现 %llu 个不可读区域。\r\n\r\n详情请查看日志。\r\n", (unsigned long long)failedRegions);
+                SetWindowTextW(g_hEditLog, msg);
+                MessageBoxW(hWnd,
+                    L"诊断完成，发现部分内存区域不可读。\n\n请查看日志了解详情。",
+                    L"HDC - 副机",
+                    MB_OK | MB_ICONWARNING);
+                OpenFileExplorerToLog();
+            }
+            break;
+
+        case OP_DIAGNOSE_CANCELLED:
+            CloseDiagnosisDialog();
+            SetWindowTextW(g_hEditLog, L"诊断已取消\r\n");
             break;
         }
 
@@ -636,13 +954,14 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         SetWindowPos(g_hEditFile, nullptr, margin, margin, w - margin*3 - btnW, editH, SWP_NOZORDER);
         SetWindowPos(g_hBtnSelect, nullptr, w - margin - btnW, margin, btnW, btnH, SWP_NOZORDER);
 
-        // Button row (2 buttons: 检测可行性, 开始操作)
+        // Button row (3 buttons: 检测可行性, 开始操作, 诊断)
         int startY = margin + editH + margin;
         int btnSpacing = 10;
         int btnAreaWidth = w - margin*2;
-        int singleBtnW = (btnAreaWidth - btnSpacing) / 2;
+        int singleBtnW = (btnAreaWidth - btnSpacing*2) / 3;
         SetWindowPos(g_hBtnDetect, nullptr, margin, startY, singleBtnW, btnH, SWP_NOZORDER);
         SetWindowPos(g_hBtnStart, nullptr, margin + singleBtnW + btnSpacing, startY, singleBtnW, btnH, SWP_NOZORDER);
+        SetWindowPos(g_hBtnDiagnose, nullptr, margin + (singleBtnW + btnSpacing)*2, startY, singleBtnW, btnH, SWP_NOZORDER);
 
         // Log edit box
         int logY = startY + btnH + margin;
@@ -667,7 +986,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
                     PWSTR pCmdLine, int nCmdShow) {
 
-    INITCOMMONCONTROLSEX icex = { sizeof(icex), ICC_STANDARD_CLASSES };
+    INITCOMMONCONTROLSEX icex = { sizeof(icex), ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS };
     InitCommonControlsEx(&icex);
 
     WNDCLASSEX wc = {0};
@@ -726,6 +1045,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         0, 0, 0, 0, g_hWnd, (HMENU)IDC_BTN_START, hInstance, nullptr
     );
     SendMessage(g_hBtnStart, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+
+    // 诊断 button (initially disabled, enabled after operation succeeds)
+    g_hBtnDiagnose = CreateWindow(
+        L"BUTTON", L"诊断",
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_DISABLED,
+        0, 0, 0, 0, g_hWnd, (HMENU)IDC_BTN_DIAGNOSE, hInstance, nullptr
+    );
+    SendMessage(g_hBtnDiagnose, WM_SETFONT, (WPARAM)g_hFont, TRUE);
 
     // Log edit box
     g_hEditLog = CreateWindowEx(
