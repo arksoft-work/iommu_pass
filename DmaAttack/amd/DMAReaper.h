@@ -185,11 +185,15 @@ public:
     // This gives the device full read+write access to all RAM
     bool PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId);
 
-private:
     //-------------------------------------------------------------------------
-    // Memory Access
+    // Memory Access (public for diagnostics)
     //-------------------------------------------------------------------------
     bool ReadBytes(uint64_t addr, size_t size, uint8_t* buffer);
+
+private:
+    //-------------------------------------------------------------------------
+    // Memory Access (private)
+    //-------------------------------------------------------------------------
     bool WriteBytes(uint64_t addr, size_t size, const uint8_t* buffer);
     uint64_t ReadU64(uint64_t addr);
     uint32_t ReadU32(uint64_t addr);
