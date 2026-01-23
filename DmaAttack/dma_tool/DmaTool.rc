@@ -23,11 +23,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Security Research"
             VALUE "FileDescription", "DMA Reaper - IOMMU Bypass Tool"
-            VALUE "FileVersion", "1.0.0.0"
+            VALUE "FileVersion", "1.0.0"
             VALUE "InternalName", "DMAReaper"
             VALUE "OriginalFilename", "DMAReaper.exe"
             VALUE "ProductName", "DMA Reaper"
-            VALUE "ProductVersion", "1.0.0.0"
+            VALUE "ProductVersion", "1.0.0"
         END
     END
     BLOCK "VarFileInfo"

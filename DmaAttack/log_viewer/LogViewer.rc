@@ -23,11 +23,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Security Research"
             VALUE "FileDescription", "DMA Log Viewer"
-            VALUE "FileVersion", "1.0.0.0"
+            VALUE "FileVersion", "1.0.0"
             VALUE "InternalName", "LogViewer"
             VALUE "OriginalFilename", "LogViewer.exe"
             VALUE "ProductName", "DMA Log Viewer"
-            VALUE "ProductVersion", "1.0.0.0"
+            VALUE "ProductVersion", "1.0.0"
         END
     END
     BLOCK "VarFileInfo"

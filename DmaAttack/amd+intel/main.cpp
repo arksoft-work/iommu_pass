@@ -33,7 +33,8 @@
 #define IDC_EDIT_LOG     1004
 #define WM_LOG_MESSAGE   (WM_USER + 1)
 
-static const wchar_t* APP_TITLE = L"HDC - 副机 (AMD+Intel)";
+static const wchar_t* APP_VERSION = L"1.0.0";
+static const wchar_t* APP_TITLE = L"HDC - 副机 (AMD+Intel) v1.0.0";
 static const wchar_t* CLASS_NAME = L"DMAReaperClass";
 
 //-----------------------------------------------------------------------------
@@ -192,8 +193,20 @@ static void AppendLog(const wchar_t* text) {
 }
 
 // Write only to log file (detailed)
-static void LogToFile(const char* message) {
+static void LogToFile(const char* message, bool addTimestamp = true) {
     std::lock_guard<std::mutex> lock(g_logMutex);
+
+    // Add timestamp for non-empty, non-header lines
+    if (addTimestamp && message && message[0] != '\0' && message[0] != '\n' &&
+        message[0] != '#' && message[0] != '=' && message[0] != ' ') {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        char timestamp[32];
+        snprintf(timestamp, sizeof(timestamp), "[%02d:%02d:%02d] ",
+                 st.wHour, st.wMinute, st.wSecond);
+        g_logBuffer.append(timestamp);
+    }
+
     g_logBuffer.append(message);
 }
 
@@ -216,18 +229,51 @@ static void OnLogMessage(LogLevel level, const char* message, void* userData) {
 // Worker Thread
 //-----------------------------------------------------------------------------
 
-// Helper function to encrypt and save log from memory buffer
+// Helper function to encrypt and save log from memory buffer (appends to existing log)
 static void EncryptAndSaveLog() {
     std::lock_guard<std::mutex> lock(g_logMutex);
+    g_logBuffer.append("\n=== End of Session ===\n\n");
 
-    g_logBuffer.append("\n=== End of Log ===\n");
-
-    // Encrypt directly from memory buffer - no temp file ever touches disk
     std::wstring encryptedLogPath = L"hdc.log";
     FileEncryption enc;
-    enc.EncryptBuffer(g_logBuffer.data(), g_logBuffer.size(), encryptedLogPath);
 
-    // Clear the buffer
+    // Check if existing log file exists, decrypt and append
+    std::string existingLog;
+    if (GetFileAttributesW(encryptedLogPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        // Decrypt existing log to temp file
+        wchar_t tempPath[MAX_PATH];
+        GetTempPathW(MAX_PATH, tempPath);
+        wcscat_s(tempPath, L"hdc_temp.txt");
+
+        if (enc.DecryptFile(encryptedLogPath, tempPath)) {
+            // Read decrypted content
+            HANDLE hFile = CreateFileW(tempPath, GENERIC_READ, FILE_SHARE_READ,
+                                       nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hFile != INVALID_HANDLE_VALUE) {
+                LARGE_INTEGER fileSize;
+                if (GetFileSizeEx(hFile, &fileSize) && fileSize.QuadPart > 0) {
+                    existingLog.resize((size_t)fileSize.QuadPart);
+                    DWORD bytesRead = 0;
+                    ReadFile(hFile, &existingLog[0], (DWORD)existingLog.size(), &bytesRead, nullptr);
+                    existingLog.resize(bytesRead);
+                }
+                CloseHandle(hFile);
+            }
+            DeleteFileW(tempPath);
+        }
+    }
+
+    // Combine existing log with new log
+    std::string combinedLog;
+    if (!existingLog.empty()) {
+        combinedLog = existingLog + g_logBuffer;
+    } else {
+        combinedLog = g_logBuffer;
+    }
+
+    // Encrypt and save combined log
+    enc.EncryptBuffer(combinedLog.data(), combinedLog.size(), encryptedLogPath);
+
     g_logBuffer.clear();
     g_logBuffer.shrink_to_fit();
 }

@@ -1,6 +1,11 @@
 /**
  * @file DMAReaper.cpp
  * @brief DMAReaper Implementation - AMD IOMMU Bypass
+ *
+ * This module provides functionality to:
+ * 1. Locate AMD IOMMU via IVRS ACPI table
+ * 2. Auto-detect DMA device PCI bus number
+ * 3. Configure identity-mapped page tables for DMA device
  */
 
 #include "DMAReaper.h"
@@ -9,26 +14,165 @@
 #include <cstring>
 #include <stdexcept>
 
-//-----------------------------------------------------------------------------
-// Constructor / Destructor
-//-----------------------------------------------------------------------------
+//=============================================================================
+// AMD IOMMU Constants (per AMD IOMMU Specification)
+//=============================================================================
+namespace {
+    //-------------------------------------------------------------------------
+    // DTE qword0 bits (Device Table Entry)
+    //|  Bits | Field                       | Meaning (per spec)                                                                                                                                                              |
+    //| ----: | -------------------------- - | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ - |
+    //|    63 | **Reserved * *| Must be 0; non - zero reported as an event when * *V = 1 * *. ([AMD Documentation][1])                                                                                                 |
+    //|    62 | **IW * *| I / O * *write * *permission(used with page - table perms; if Mode = 000b, this bit defines write permission). ([AMD Documentation][1])                                                |
+    //|    61 | **IR * *| I / O * *read * *permission(used with page - table perms; if Mode = 000b, this bit defines read permission). ([AMD Documentation][1])                                                  |
+    //| 60:58 | **GCR3 TRP[14:12] * *| Guest CR3 table root pointer upper bits(used when guest translation supported / enabled; otherwise must be 0). ([AMD Documentation][1])                                          |
+    //| 57 : 56 | **GLX * *| Guest CR3 table * *levels * *(00 = 1 - level, 01 = 2 - level, 10 = 3 - level, 11 = reserved).Ignored when * *GV = 0 * *; must be 0 if** GTSup = 0 * *. ([AMD Documentation][1])                         |
+    //|    55 | **GV * *| Guest translation valid : 0 = GPA→SPA only; 1 = guest translation active when PASID valid(uses GLX + GCR3 table root pointer).Must be 0 if** GTSup = 0 * *. ([AMD Documentation][1])   |
+    //|    54 | **GIoV * *| Guest I / O protection valid(treat no - PASID as PASID = 0 when enabled; requires GIoSup, etc.). ([AMD Documentation][1])                                                            |
+    //|    53 | **GPRP * *| Guest PPR auto - response includes PASID when request had PASID(requires EPHSup). ([AMD Documentation][1])                                                                       |
+    //|    52 | **PPR * *| Enables PRI Page - Request(PPR) requests; if disabled, PPR requests dropped and logged. ([AMD Documentation][1])                                                                 |
+    //| 51:12 | **Page Table Root Pointer * *| System physical address of the * *root page table * *for the device’s** GPA→SPA** translation; used only when translation enabled. ([AMD Documentation][1])                       |
+    //|  11:9 | **Mode * *| GPA→SPA paging depth : **000b disabled * *(SPA = GPA; access via IR / IW), ** 001b..110b = 1..6 levels**, **111b reserved * *(and can be event when V = 1, TV = 1). ([AMD Documentation][1]) |
+    //|   8 : 7 | **HAD * *| Host Access / Dirty update control(whether IOMMU sets Access / Dirty bits in host tables; depends on HASup / HDSup). ([AMD Documentation][1])                                        |
+    //|   6 : 2 | **Reserved * *| Non - zero reported as an event when * *V = 1 * *. ([AMD Documentation][1])                                                                                                            |
+    //|     1 | **TV * *| Translation info valid(covers IW / IR, root pointer, Mode, GV).Not meaningful when V = 0. ([AMD Documentation][1])                                                                |
+    //|     0 | **V * *| DTE valid(when 0, DTE bits[127:1] invalid; transactions not intercepted by interrupt remap are passed through). ([AMD Documentation][1]) |
+    //[1] : https ://docs.amd.com/api/khub/documents/GD6kOXjzWsek8QUbn_qMvg/content "AMD I/O Virtualization Technology (IOMMU) Specification, 48882"
+    //-------------------------------------------------------------------------
+    constexpr uint64_t DTE_V  = (1ULL << 0);             // bit 0:  Valid
+    constexpr uint64_t DTE_TV = (1ULL << 1);             // bit 1:  Translation Valid
+    // bits [8:5]: reserved in DTE (used for NextLevel in PTE)
+    // bits [11:9]: Mode (0=passthrough, 4=4-level paging)
+    constexpr uint64_t DTE_MODE_SHIFT = 9;
+    constexpr uint64_t DTE_MODE_4LEVEL = (4ULL << DTE_MODE_SHIFT);
+    // bits [51:12]: Page Table Root pointer (4KB aligned)
+    constexpr uint64_t DTE_IR = (1ULL << 61);            // bit 61: IO Read permission
+    constexpr uint64_t DTE_IW = (1ULL << 62);            // bit 62: IO Write permission
 
-DMAReaper::DMAReaper() {
+    //-------------------------------------------------------------------------
+    // DTE qword1 (bits 127:64) — translation/ATS + domain fields
+    //-------------------------------------------------------------------------
+    //| Bits | Field | What it controls                                                                                                                                                                         |
+    //| ------: | ---------------------------------- - | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+    //| 127 : 107 | **GCR3 Table Root Pointer[51:31] * *| Guest CR3 table root pointer upper bits(used when guest translation active).                                                                                                            |
+    //|     106 | **SATS * *| Secure ATS(ATS requests processed as secure vs non - secure).                                                                                                                             |
+    //| 105 : 104 | **SysMgt * *| Handling of device - initiated accesses in the * system management address space * (block / forward / translate modes).                                                                          |
+    //|     103 | **EX * *| “Allow exclusion”(whether accesses to the IOMMU exclusion range bypass translation / access checks).                                                                                      |
+    //|     102 | **SD * *| Snoop - disable for IOMMU page - table walks for this device.                                                                                                                                |
+    //|     101 | **Cache * *| IOTLB cache hint for ATS translations(cache vs avoid caching).                                                                                                                          |
+    //|  100 : 99 | **IoCtl * *| Port I / O control(block / forward / translate - as - memory / reserved).                                                                                                                           |
+    //|      98 | **SA * *| Suppress * all * IO_PAGE_FAULT event logging for memory accesses from this device.                                                                                                         |
+    //|      97 | **SE * *| Suppress repeated IO_PAGE_FAULT logs(only first fault while cached).                                                                                                                    |
+    //|      96 | **I * *| ATS / IOTLB enable(controls response to ATS translation requests).                                                                                                                        |
+    //|   95 : 80 | **GCR3 Table Root Pointer[30:15] * *| Guest CR3 table root pointer lower bits(when guest translation supported / enabled).                                                                                                      |
+    //|   79 : 64 | **DomainID * *| Software - chosen domain tag used by the IOMMU to tag translation caches + event log entries; devices sharing a DomainID must share Mode / root pointer settings(or behavior is undefined). |
+
+    // bits [15:0] (DTE[79:64]): Domain ID
+    // bit 16 (DTE[80]): I (IOTLB enable)
+    // bit 17 (DTE[81]): SE (Suppress I/O page fault events)
+    constexpr uint64_t DTE_DOMID_SHIFT = 0;
+    constexpr uint64_t DTE_I  = (1ULL << 16);            // IOTLB enable
+    constexpr uint64_t DTE_SE = (1ULL << 17);            // Suppress page fault events
+
+    //-------------------------------------------------------------------------
+    // DTE qword2 (bits 191:128) — interrupt remapping controls + interrupt table pointer
+    //-------------------------------------------------------------------------
+    //| Bits | Field | What it controls                                                                                                                                                         |
+    //| ------: | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+    //|     191 | **Lint1Pass * *| Pass - through vs target - abort for LINT1(legacy PIC NMI) interrupt messages.                                                                                              |
+    //|     190 | **Lint0Pass * *| Pass - through vs target - abort for LINT0(legacy PIC ExtInt) interrupt messages.                                                                                           |
+    //| 189 : 188 | **IntCtl * *| Fixed / arbitrated interrupt handling : abort / forward unmapped / remap / reserved.If * *IntCtl = 10b**, interrupt - table root pointer must be valid; otherwise it’s ignored. |
+    //|     187 | **HPTMode * *| Host Page Table Mode hint(optimization hint; reserved if SATSSup = 0).                                                                                                    |
+    //|     186 | **NMIPass * *| Pass - through vs target - abort for NMI messages.                                                                                                                           |
+    //|     185 | **EIntPass * *| Pass - through vs target - abort for ExtInt messages.                                                                                                                        |
+    //|     184 | **InitPass * *| Pass - through vs target - abort for INIT messages.                                                                                                                          |
+    //| 183:182 | **GuestPagingMode * *| Guest page - table start level when guest translation enabled(Start Level 4 = PML4E, 5 = PML5E; others reserved).                                                             |
+    //| 181 : 180 | **Reserved * *| Must be 0.                                                                                                                                                               |
+    //| 179 : 134 | **Interrupt Table Root Pointer * *| SPA base of the device’s interrupt remapping table(only used when interrupt translation enabled); must be** 128 - byte aligned * *.                                         |
+    //|     133 | **IG * *| Ignore unmapped interrupts(suppresses IO_PAGE_FAULT event logging for interrupt messages).                                                                              |
+    //| 132:129 | **IntTabLen * *| Interrupt table length encoding(1 entry … up to 2048 entries; 11xxb reserved).                                                                                          |
+    //|     128 | **IV * *| Interrupt map valid(enables use of the interrupt - remapping portion). |
+
+    //-------------------------------------------------------------------------
+    // DTE qword3 (bits 255:192) — vIOMMU + guest IDs + attribute override
+    //-------------------------------------------------------------------------
+    //| Bits | Field | What it controls                                                                                          |
+    //| ------:     | ------------------ - | -------------------------------------------------------------------------------------------------------- - |
+    //| 255 : 248   | **SnoopAttribute * *| Used(when AttrV = 1) with guest PTE bits to help set the ATS “N / NoSnoop” behavior for guest ATS responses. |
+    //|     247     | **Mode0FC * *| FC override used when DTE.Mode = 0 for untranslated DMA + guest ATS requests(affects NoSnoop handling).    |
+    //|     246     | **AttrV * *| Attribute override valid for Mode0FC / SnoopAttribute(otherwise those fields must be 0).                   |
+    //|     245     | **Reserved * *| Must be 0 (reserved check behavior differs when SNPSup = 1).                                                |
+    //| 244 : 240   | **Reserved * *| Must be 0.                                                                                                |
+    //| 239 : 224   | **GuestID[15:0] * *| Host - assigned guest identifier(meaningful only when vIOMMU is enabled for the device).                   |
+    //| 223 : 208   | **GDeviceID[15:0] * *| Guest - assigned DeviceID for the device(can differ from host DeviceID).                                   |
+    //|     207     | **vImuEn * *| Device is assigned under a guest with IOMMU virtualization enabled(vIOMMU).                              |
+    //| 206 : 192   | **Reserved * *| Must be 0 (non - zero may be reported as an event when IV = 1 per the table text). |
+
+
+    //-------------------------------------------------------------------------
+    // Page Table Entry bits (per AMD IOMMU Specification)
+    //
+    // PTE format (bits [63:0]):
+    //   [62]    IW - IO Write permission
+    //   [61]    IR - IO Read permission
+    //   [51:12] Page Address (SPA of mapped page, or next-level table)
+    //   [8:5]   NextLevel - next translation level (or 7 for large page)
+    //   [0]     PR - Present/Valid
+    //
+    // For large pages, NextLevel=7 and page size is determined by
+    // physical address alignment (first zero bit starting at bit 12)
+    //-------------------------------------------------------------------------
+    constexpr uint64_t IOMMU_PR = (1ULL << 0);           // Present/Valid
+    constexpr uint64_t IOMMU_IR = (1ULL << 61);          // IO Read permission
+    constexpr uint64_t IOMMU_IW = (1ULL << 62);          // IO Write permission
+
+    // NextLevel=7 indicates large page terminal entry
+    // Page size derived from physical address alignment:
+    //   - 2MB aligned (bits [20:12]=0) → 2MB page
+    //   - 1GB aligned (bits [29:12]=0) → 1GB page
+    constexpr uint64_t IOMMU_LARGE_PAGE = (7ULL << 5);   // NextLevel=7 for large pages (0xE0)
+
+    // NextLevel field values (bits [8:5]) - for non-leaf PTE entries
+    constexpr uint64_t NEXT_LEVEL_PDPT = (3ULL << 5);    // Points to PDPT (level 3)
+    constexpr uint64_t NEXT_LEVEL_PD   = (2ULL << 5);    // Points to PD (level 2)
+
+    // Combined permission bits for read+write access
+    constexpr uint64_t IOMMU_RW = IOMMU_IR | IOMMU_IW;
+
+    //-------------------------------------------------------------------------
+    // Address masks
+    //-------------------------------------------------------------------------
+    constexpr uint64_t ADDR_MASK_4K  = 0x000FFFFFFFFFF000ULL;  // 4KB aligned
+    constexpr uint64_t ADDR_MASK_2M  = 0x000FFFFFFFE00000ULL;  // 2MB aligned
+
+    // Page table location offset from Device Table Base
+    // BIOS typically reserves 2MB for IOMMU structures
+    // Device Table is at base, page tables placed at +1MB offset
+    // This keeps page tables within the 2MB reserved region, safe from OS allocation
+    constexpr uint64_t PAGE_TABLE_OFFSET = 0x100000;  // 1MB offset
+    constexpr uint64_t RESERVED_REGION_SIZE = 0x200000;  // 2MB reserved region
 }
+
+//=============================================================================
+// Constructor / Destructor
+//=============================================================================
+
+DMAReaper::DMAReaper() = default;
 
 DMAReaper::~DMAReaper() {
     Close();
 }
 
-//-----------------------------------------------------------------------------
+//=============================================================================
 // Initialization
-//-----------------------------------------------------------------------------
+//=============================================================================
 
 bool DMAReaper::Initialize(const char* device, const char* remote) {
     LC_CONFIG config = { 0 };
     config.dwVersion = LC_CONFIG_VERSION;
     config.dwPrintfVerbosity = m_config.verbose ? LC_CONFIG_PRINTF_V : 0;
 
+    // Determine connection type
     bool isRemoteDevice = (strncmp(device, "rpc://", 6) == 0) ||
                           (strncmp(device, "rawudp://", 9) == 0);
 
@@ -44,6 +188,7 @@ bool DMAReaper::Initialize(const char* device, const char* remote) {
         LogVerbose("[*] Initializing local device: %s\n", device);
     }
 
+    // Create LeechCore handle
     PLC_CONFIG_ERRORINFO pErrorInfo = nullptr;
     m_hLC = LcCreateEx(&config, &pErrorInfo);
 
@@ -74,9 +219,9 @@ void DMAReaper::Close() {
     }
 }
 
-//-----------------------------------------------------------------------------
-// Logging helpers
-//-----------------------------------------------------------------------------
+//=============================================================================
+// Logging
+//=============================================================================
 
 void DMAReaper::Log(LogLevel level, const char* fmt, ...) {
     char buffer[2048];
@@ -114,9 +259,9 @@ void DMAReaper::LogVerbose(const char* fmt, ...) {
     }
 }
 
-//-----------------------------------------------------------------------------
-// Memory Access
-//-----------------------------------------------------------------------------
+//=============================================================================
+// Memory Access (Low-level DMA operations)
+//=============================================================================
 
 bool DMAReaper::ReadBytes(uint64_t addr, size_t size, uint8_t* buffer) {
     if (!m_hLC || !buffer) return false;
@@ -152,17 +297,9 @@ bool DMAReaper::WriteU32(uint64_t addr, uint32_t value) {
     return WriteBytes(addr, sizeof(uint32_t), (const uint8_t*)&value);
 }
 
-//-----------------------------------------------------------------------------
+//=============================================================================
 // ACPI Table Search
-//-----------------------------------------------------------------------------
-
-bool DMAReaper::ExtractExitBootServices(const uint8_t* efiTableData, size_t size, uint64_t efiTableAddr) {
-    if (size < 0x60) return false;
-    uint32_t revision = *(uint32_t*)(efiTableData + 0x20);
-    uint64_t bsPtr = *(uint64_t*)(efiTableData + 0x60);
-    if (revision == 0 || bsPtr == 0 || bsPtr % 8 != 0) return false;
-    return true;
-}
+//=============================================================================
 
 uint64_t DMAReaper::FindAcpiVendorTable(uint64_t efiSystemTableAddr) {
     uint8_t efiData[0x80];
@@ -190,7 +327,7 @@ uint64_t DMAReaper::FindAcpiVendorTable(uint64_t efiSystemTableAddr) {
     return 0;
 }
 
-uint64_t DMAReaper::FindDmarFromRsdp(uint64_t rsdpAddr) {
+uint64_t DMAReaper::FindIvrsFromRsdp(uint64_t rsdpAddr) {
     ACPI_RSDP rsdp;
     if (!ReadBytes(rsdpAddr, sizeof(rsdp), (uint8_t*)&rsdp)) {
         return 0;
@@ -231,8 +368,8 @@ uint64_t DMAReaper::FindDmarFromRsdp(uint64_t rsdpAddr) {
     return 0;
 }
 
-uint64_t DMAReaper::SearchForAllTables(int maxAttempts) {
-    LogVerbose("[*] Scanning for IVRS table...\n");
+uint64_t DMAReaper::ScanForIvrsTable(int maxAttempts) {
+    LogVerbose("[*] Scanning memory for IVRS table...\n");
     m_seenCandidates.clear();
 
     for (uint64_t baseAddr = m_config.minAddr; baseAddr < m_config.maxAddr; baseAddr += PAGE_SIZE * BATCH_SIZE) {
@@ -263,7 +400,6 @@ uint64_t DMAReaper::SearchForAllTables(int maxAttempts) {
                 DWORD dataLen = ppMEMs[i]->cb;
 
                 for (DWORD offset = 0; offset + 8 <= dataLen; offset++) {
-                    // Check for IVRS
                     if (offset + 4 <= dataLen && memcmp(data + offset, "IVRS", 4) == 0) {
                         uint64_t absAddr = addr + offset;
                         if (m_seenCandidates.count(absAddr) == 0) {
@@ -285,27 +421,30 @@ uint64_t DMAReaper::SearchForAllTables(int maxAttempts) {
     return 0;
 }
 
-//-----------------------------------------------------------------------------
-// IOMMU Functions
-//-----------------------------------------------------------------------------
+//=============================================================================
+// IOMMU Discovery
+//=============================================================================
 
 uint64_t DMAReaper::FindIommuMmioBase() {
     LogUI("[*] Scanning for IOMMU...\n");
     LogVerbose("[*] Searching for IVRS table to locate IOMMU MMIO base...\n");
 
-    uint64_t ivrsAddr = SearchForAllTables(m_config.intensity);
+    // Scan memory for IVRS table
+    uint64_t ivrsAddr = ScanForIvrsTable(m_config.intensity);
     if (ivrsAddr == 0) {
         LogUI("[-] Failed to find IOMMU table\n");
         LogVerbose("[-] Failed to find IVRS table\n");
         return 0;
     }
 
+    // Verify signature
     uint8_t sig[4];
     if (!ReadBytes(ivrsAddr, 4, sig) || memcmp(sig, "IVRS", 4) != 0) {
         LogVerbose("[-] Found table is not IVRS\n");
         return 0;
     }
 
+    // Read IVRS header
     IVRS_HEADER ivrsHeader;
     if (!ReadBytes(ivrsAddr, sizeof(ivrsHeader), (uint8_t*)&ivrsHeader)) {
         LogVerbose("[-] Failed to read IVRS header\n");
@@ -314,18 +453,21 @@ uint64_t DMAReaper::FindIommuMmioBase() {
 
     LogVerbose("[+] IVRS table found at: 0x%016llX (Length: %u)\n", ivrsAddr, ivrsHeader.Header.Length);
 
+    // Read full table and parse IVHD blocks
     std::vector<uint8_t> tableData(ivrsHeader.Header.Length);
     if (!ReadBytes(ivrsAddr, ivrsHeader.Header.Length, tableData.data())) {
         LogVerbose("[-] Failed to read full IVRS table\n");
         return 0;
     }
 
+    // Find first IVHD block (contains IOMMU MMIO base)
     size_t offset = sizeof(IVRS_HEADER);
     while (offset < ivrsHeader.Header.Length) {
         uint8_t blockType = tableData[offset];
         uint16_t blockLength = *(uint16_t*)(tableData.data() + offset + 2);
         if (blockLength == 0) break;
 
+        // IVHD block types: 0x10 (legacy), 0x11, 0x40 (extended)
         if (blockType == 0x10 || blockType == 0x11 || blockType == 0x40) {
             if (offset + 16 <= ivrsHeader.Header.Length) {
                 uint64_t mmioBase = *(uint64_t*)(tableData.data() + offset + 8);
@@ -349,6 +491,20 @@ uint64_t DMAReaper::GetDeviceTableBase(uint64_t mmioBase) {
     return devTableBase & 0xFFFFFFFFFFFFF000ULL;
 }
 
+uint64_t DMAReaper::GetDeviceTableSize(uint64_t mmioBase) {
+    // Per AMD IOMMU spec, bits [8:0] of DEV_TABLE_BASE_LOW contain the size field
+    // Size = 2^(n+12) bytes, where n = bits[8:0]
+    // n=0: 4KB (128 devices), n=9: 2MB (65536 devices - maximum)
+    uint32_t devTableBaseLow = ReadU32(mmioBase + AMD_IOMMU_MMIO::DEV_TABLE_BASE_LOW);
+    uint32_t sizeField = devTableBaseLow & 0x1FF;  // bits [8:0]
+    uint64_t size = 1ULL << (sizeField + 12);      // 2^(n+12) bytes
+    return size;
+}
+
+//=============================================================================
+// Device Table Entry Operations
+//=============================================================================
+
 bool DMAReaper::ReadDeviceTableEntry(uint64_t deviceTableBase, uint16_t deviceId, AMD_DEVICE_TABLE_ENTRY& dte) {
     uint64_t dteAddr = deviceTableBase + (deviceId * sizeof(AMD_DEVICE_TABLE_ENTRY));
     return ReadBytes(dteAddr, sizeof(AMD_DEVICE_TABLE_ENTRY), (uint8_t*)&dte);
@@ -359,844 +515,717 @@ bool DMAReaper::WriteDeviceTableEntry(uint64_t deviceTableBase, uint16_t deviceI
     return WriteBytes(dteAddr, sizeof(AMD_DEVICE_TABLE_ENTRY), (const uint8_t*)&dte);
 }
 
-//-----------------------------------------------------------------------------
+//=============================================================================
 // Page Table Construction
-//-----------------------------------------------------------------------------
+//=============================================================================
 
-uint64_t DMAReaper::FindUnusedPhysicalMemory() {
-    // Find a region of physical memory that appears unused
-    // We need ~2MB for our page tables
+uint64_t DMAReaper::FindPageTableLocation(uint64_t deviceTableBase, uint64_t mmioBase) {
+    // Place page tables within the BIOS-reserved IOMMU memory region
     //
-    // IMPORTANT: The 1GB-2GB range (0x40000000-0x80000000) gets corrupted after
-    // certain games run. We search in higher memory (above 4GB) where there's
-    // typically more free space and less chance of interference.
+    // Memory layout (within 2MB reserved region):
+    //   deviceTableBase + 0x000000: Device Table (up to 1MB typically)
+    //   deviceTableBase + 0x100000: Our page tables start here (+1MB)
+    //   deviceTableBase + 0x200000: End of 2MB reserved region
     //
-    // Search strategy:
-    //   1. First try high memory (above 4GB) - safest
-    //   2. Then try RAM_SIZE - 512MB region (near top of RAM)
-    //   3. Fallback to a proportional address based on RAM size
+    // Why this is safe:
+    // 1. BIOS typically reserves 2MB for IOMMU structures
+    // 2. Device Table rarely exceeds 1MB (requires 32K+ devices)
+    // 3. We place page tables at fixed +1MB offset, within reserved region
+    // 4. OS marks this entire region as reserved, won't allocate from it
 
-    LogVerbose("[*] Searching for unused physical memory region...\n");
+    LogVerbose("[*] Calculating page table location...\n");
+    LogVerbose("    Device Table Base: 0x%016llX\n", deviceTableBase);
 
-    const uint64_t REGION_SIZE = 0x200000;   // 2MB needed
+    // Log Device Table size for reference
+    uint64_t deviceTableSize = GetDeviceTableSize(mmioBase);
+    LogVerbose("    Device Table Size: 0x%llX bytes (%llu KB)\n", deviceTableSize, deviceTableSize / 1024);
 
-    // Calculate RAM size in bytes (use config or default to 16GB)
-    uint64_t ramSizeBytes = m_config.ramSizeGB * (1ULL << 30);
-    if (ramSizeBytes < (4ULL << 30)) {
-        ramSizeBytes = 16ULL << 30;  // Default to 16GB if not set
+    // Place page tables at fixed +1MB offset, with 4KB alignment
+    uint64_t pageTableAddr = deviceTableBase + PAGE_TABLE_OFFSET;
+    pageTableAddr = (pageTableAddr + 0xFFF) & ~0xFFFULL;  // Ensure 4KB aligned
+
+    LogVerbose("    Page Table Location: 0x%016llX (+1MB from Device Table Base)\n", pageTableAddr);
+
+    // Calculate required size for page tables
+    // Structure: PML4 (4KB) + PDPT (4KB) + PD tables (4KB × numGB)
+    int numGbToMap = (int)m_config.ramSizeGB;
+    if (numGbToMap <= 0) numGbToMap = 16;
+    if (numGbToMap > 512) numGbToMap = 512;
+    uint64_t requiredSize = (2 + numGbToMap) * 0x1000;  // PML4 + PDPT + PDs
+
+    LogVerbose("    Required size: 0x%llX bytes (%d KB) for %d GB RAM\n",
+               requiredSize, (int)(requiredSize / 1024), numGbToMap);
+
+    // Verify page tables fit within 2MB reserved region (1MB to 2MB range)
+    uint64_t endAddr = pageTableAddr + requiredSize;
+    uint64_t maxAddr = deviceTableBase + RESERVED_REGION_SIZE;  // 2MB boundary
+    if (endAddr > maxAddr) {
+        LogVerbose("[-] ERROR: Page tables would exceed 2MB reserved region!\n");
+        LogVerbose("    End address: 0x%016llX, Max: 0x%016llX\n", endAddr, maxAddr);
+        return 0;
     }
+    LogVerbose("    End address: 0x%016llX (within 2MB boundary)\n", endAddr);
 
-    // Strategy 1: Search high memory (4GB to RAM_SIZE - 1GB)
-    // This region is typically less used by the OS kernel and games
-    uint64_t highStart = 4ULL << 30;  // 4GB
-    uint64_t highEnd = ramSizeBytes - (1ULL << 30);  // RAM_SIZE - 1GB
+    // Verify the region is accessible (in reserved memory)
+    // Test read at start, middle, and end of the region
+    uint8_t testBuf[8];
 
-    LogVerbose("[*] Searching high memory (0x%llX - 0x%llX)...\n", highStart, highEnd);
+    LogVerbose("[*] Verifying page table region is accessible...\n");
 
-    for (uint64_t addr = highStart; addr < highEnd; addr += REGION_SIZE) {
-        bool regionFree = true;
-
-        // Sample a few pages in this region
-        for (uint64_t offset = 0; offset < REGION_SIZE && regionFree; offset += 0x40000) {
-            uint64_t checkAddr = addr + offset;
-            uint8_t sample[64];
-
-            if (!ReadBytes(checkAddr, sizeof(sample), sample)) {
-                regionFree = false;
-                break;
-            }
-
-            // Check if page is all zeros or all 0xFF (likely unused)
-            bool allZero = true;
-            bool allFF = true;
-            for (size_t i = 0; i < sizeof(sample); i++) {
-                if (sample[i] != 0x00) allZero = false;
-                if (sample[i] != 0xFF) allFF = false;
-            }
-
-            if (!allZero && !allFF) {
-                regionFree = false;
-            }
-        }
-
-        if (regionFree) {
-            LogVerbose("[+] Found unused region at 0x%016llX (size: 0x%llX)\n", addr, REGION_SIZE);
-            return addr;
-        }
+    if (!ReadBytes(pageTableAddr, sizeof(testBuf), testBuf)) {
+        LogVerbose("[-] Cannot read page table start address (0x%016llX)!\n", pageTableAddr);
+        return 0;
     }
+    LogVerbose("    Start address OK\n");
 
-    // Strategy 2: Try near top of RAM (RAM_SIZE - 512MB to RAM_SIZE - 256MB)
-    // This region is often unused physical memory holes
-    uint64_t topStart = ramSizeBytes - (512ULL << 20);  // RAM_SIZE - 512MB
-    uint64_t topEnd = ramSizeBytes - (256ULL << 20);    // RAM_SIZE - 256MB
-
-    LogVerbose("[*] Searching near top of RAM (0x%llX - 0x%llX)...\n", topStart, topEnd);
-
-    for (uint64_t addr = topStart; addr < topEnd; addr += REGION_SIZE) {
-        bool regionFree = true;
-
-        for (uint64_t offset = 0; offset < REGION_SIZE && regionFree; offset += 0x40000) {
-            uint64_t checkAddr = addr + offset;
-            uint8_t sample[64];
-
-            if (!ReadBytes(checkAddr, sizeof(sample), sample)) {
-                regionFree = false;
-                break;
-            }
-
-            bool allZero = true;
-            bool allFF = true;
-            for (size_t i = 0; i < sizeof(sample); i++) {
-                if (sample[i] != 0x00) allZero = false;
-                if (sample[i] != 0xFF) allFF = false;
-            }
-
-            if (!allZero && !allFF) {
-                regionFree = false;
-            }
-        }
-
-        if (regionFree) {
-            LogVerbose("[+] Found unused region at 0x%016llX (size: 0x%llX)\n", addr, REGION_SIZE);
-            return addr;
-        }
+    uint64_t midAddr = pageTableAddr + requiredSize / 2;
+    if (!ReadBytes(midAddr, sizeof(testBuf), testBuf)) {
+        LogVerbose("[-] Cannot read page table middle address (0x%016llX)!\n", midAddr);
+        return 0;
     }
+    LogVerbose("    Middle address OK\n");
 
-    // Fallback: Use 75% of RAM as base address
-    // This is typically safe as it's above where most kernel data resides
-    uint64_t fallbackAddr = (ramSizeBytes * 3) / 4;  // 75% of RAM
-    fallbackAddr &= ~(REGION_SIZE - 1);              // Align to 2MB
+    uint64_t testEndAddr = pageTableAddr + requiredSize - 8;
+    if (!ReadBytes(testEndAddr, sizeof(testBuf), testBuf)) {
+        LogVerbose("[-] Cannot read page table end address (0x%016llX)!\n", testEndAddr);
+        return 0;
+    }
+    LogVerbose("    End address OK\n");
 
-    LogVerbose("[!] No clearly unused region found, using fallback: 0x%016llX\n", fallbackAddr);
-    return fallbackAddr;
+    LogVerbose("[+] Page table region verified (0x%llX bytes readable)\n", requiredSize);
+    return pageTableAddr;
 }
 
 uint64_t DMAReaper::BuildIdentityPageTables(uint64_t baseAddr) {
-    // Use RAM size from config (default 64GB if not specified)
+    // Validate RAM size configuration
     int numGbToMap = (int)m_config.ramSizeGB;
-    if (numGbToMap <= 0) numGbToMap = 64;
-    if (numGbToMap > 512) numGbToMap = 512;  // Max 512GB (PDPT limit)
+    if (numGbToMap <= 0) {
+        LogVerbose("[-] ERROR: RAM size not specified in config!\n");
+        return 0;
+    }
+    if (numGbToMap > 512) numGbToMap = 512;  // Max 512GB (single PML4 entry)
 
     LogVerbose("[*] Building identity-mapped page tables at 0x%016llX\n", baseAddr);
     LogVerbose("    Target RAM size: %d GB\n", numGbToMap);
 
-    const uint64_t PAGE_SIZE_LOCAL = 0x1000;
-    const uint64_t LARGE_PAGE_SIZE = 0x200000;  // 2MB
+    const uint64_t PAGE_SIZE_4K = 0x1000;
+    const uint64_t PAGE_SIZE_2M = 0x200000;
 
-    const uint64_t PERM_BITS = (1ULL << 0) | (1ULL << 61) | (1ULL << 62);
-    const uint64_t LARGE_PAGE_BIT = (1ULL << 7);
-
+    // Calculate table addresses
     uint64_t pml4Addr = baseAddr;
-    uint64_t pdptAddr = baseAddr + PAGE_SIZE_LOCAL;
-    uint64_t pdBaseAddr = baseAddr + (2 * PAGE_SIZE_LOCAL);
+    uint64_t pdptAddr = baseAddr + PAGE_SIZE_4K;
+    uint64_t pdBaseAddr = baseAddr + (2 * PAGE_SIZE_4K);
 
-    LogVerbose("    PML4 address:  0x%016llX\n", pml4Addr);
-    LogVerbose("    PDPT address:  0x%016llX\n", pdptAddr);
-    LogVerbose("    PD base addr:  0x%016llX\n", pdBaseAddr);
+    LogVerbose("    PML4:  0x%016llX\n", pml4Addr);
+    LogVerbose("    PDPT:  0x%016llX\n", pdptAddr);
+    LogVerbose("    PDs:   0x%016llX\n", pdBaseAddr);
 
-    // Build PML4
-    LogVerbose("[*] Writing PML4 table...\n");
+    //-------------------------------------------------------------------------
+    // Build PML4 (Level 4) - Single entry pointing to PDPT
+    //-------------------------------------------------------------------------
+    LogVerbose("[*] Writing PML4...\n");
     uint8_t pml4[0x1000] = {0};
     uint64_t* pml4Entries = (uint64_t*)pml4;
-    pml4Entries[0] = pdptAddr | PERM_BITS;
+
+    // PML4[0]: points to PDPT, NextLevel=3, Read+Write
+    pml4Entries[0] = (pdptAddr & ADDR_MASK_4K) | NEXT_LEVEL_PDPT | IOMMU_RW | IOMMU_PR;
+
     LogVerbose("    PML4[0] = 0x%016llX\n", pml4Entries[0]);
+
     if (!WriteBytes(pml4Addr, 0x1000, pml4)) {
         LogVerbose("[-] Failed to write PML4\n");
         return 0;
     }
 
-    // Build PDPT
-    LogVerbose("[*] Writing PDPT table (%d entries)...\n", numGbToMap);
+    //-------------------------------------------------------------------------
+    // Build PDPT (Level 3) - One entry per GB, each points to a PD
+    //-------------------------------------------------------------------------
+    LogVerbose("[*] Writing PDPT (%d entries)...\n", numGbToMap);
     uint8_t pdpt[0x1000] = {0};
     uint64_t* pdptEntries = (uint64_t*)pdpt;
+
     for (int i = 0; i < numGbToMap; i++) {
-        pdptEntries[i] = (pdBaseAddr + (i * PAGE_SIZE_LOCAL)) | PERM_BITS;
+        uint64_t pdAddr = pdBaseAddr + (i * PAGE_SIZE_4K);
+        // PDPT[i]: points to PD[i], NextLevel=2, Read+Write
+        pdptEntries[i] = (pdAddr & ADDR_MASK_4K) | NEXT_LEVEL_PD | IOMMU_RW | IOMMU_PR;
     }
+
     if (!WriteBytes(pdptAddr, 0x1000, pdpt)) {
         LogVerbose("[-] Failed to write PDPT\n");
         return 0;
     }
     LogVerbose("    PDPT entries written: %d\n", numGbToMap);
 
-    // Build PD tables
-    LogVerbose("[*] Writing %d PD tables (each covers 1GB)...\n", numGbToMap);
+    //-------------------------------------------------------------------------
+    // Build PD tables (Level 2) - 512 entries per table, each maps 2MB
+    //-------------------------------------------------------------------------
+    LogVerbose("[*] Writing %d PD tables...\n", numGbToMap);
+
     for (int pdIndex = 0; pdIndex < numGbToMap; pdIndex++) {
         uint8_t pd[0x1000] = {0};
         uint64_t* pdEntries = (uint64_t*)pd;
+
         for (int i = 0; i < 512; i++) {
-            uint64_t physAddr = ((uint64_t)pdIndex * 512 + i) * LARGE_PAGE_SIZE;
-            pdEntries[i] = physAddr | PERM_BITS | LARGE_PAGE_BIT;
+            uint64_t physAddr = ((uint64_t)pdIndex * 512 + i) * PAGE_SIZE_2M;
+            // PD entry: 2MB leaf page, Read+Write
+            pdEntries[i] = (physAddr & ADDR_MASK_2M) | IOMMU_LARGE_PAGE | IOMMU_RW | IOMMU_PR;
         }
-        if (!WriteBytes(pdBaseAddr + (pdIndex * PAGE_SIZE_LOCAL), 0x1000, pd)) {
+
+        if (!WriteBytes(pdBaseAddr + (pdIndex * PAGE_SIZE_4K), 0x1000, pd)) {
             LogVerbose("[-] Failed to write PD[%d]\n", pdIndex);
             return 0;
         }
 
-        // Log progress every 8GB
-        if ((pdIndex + 1) % 8 == 0) {
-            LogVerbose("    PD tables written: %d/%d (%d GB mapped)\n",
-                      pdIndex + 1, numGbToMap, pdIndex + 1);
+        // Log progress every 16GB
+        if ((pdIndex + 1) % 16 == 0) {
+            LogVerbose("    Progress: %d/%d GB\n", pdIndex + 1, numGbToMap);
         }
     }
 
-    // Calculate total page table size
-    int totalPages = 2 + numGbToMap;  // PML4 + PDPT + PD tables
-    LogVerbose("[+] Page tables built successfully!\n");
-    LogVerbose("    Total pages used: %d (0x%X bytes)\n", totalPages, totalPages * 0x1000);
-    LogVerbose("    Memory mapped: %d GB (0x%llX - 0x%llX)\n",
-              numGbToMap, 0ULL, (uint64_t)numGbToMap * 0x40000000ULL - 1);
+    //-------------------------------------------------------------------------
+    // Verify page tables by reading back critical entries
+    //-------------------------------------------------------------------------
+    LogVerbose("[*] Verifying page tables (read-back)...\n");
+
+    // Verify PML4[0]
+    uint8_t pml4Verify[0x1000] = {0};
+    if (!ReadBytes(pml4Addr, 0x1000, pml4Verify)) {
+        LogVerbose("[-] Failed to read back PML4\n");
+        return 0;
+    }
+    uint64_t* pml4Check = (uint64_t*)pml4Verify;
+    if (pml4Check[0] != pml4Entries[0]) {
+        LogVerbose("[-] PML4[0] read-back mismatch!\n");
+        LogVerbose("    Written: 0x%016llX\n", pml4Entries[0]);
+        LogVerbose("    Read:    0x%016llX\n", pml4Check[0]);
+        return 0;
+    }
+    LogVerbose("    PML4 verified\n");
+
+    // Verify PDPT[0]
+    uint8_t pdptVerify[0x1000] = {0};
+    if (!ReadBytes(pdptAddr, 0x1000, pdptVerify)) {
+        LogVerbose("[-] Failed to read back PDPT\n");
+        return 0;
+    }
+    uint64_t* pdptCheck = (uint64_t*)pdptVerify;
+    if (pdptCheck[0] != pdptEntries[0]) {
+        LogVerbose("[-] PDPT[0] read-back mismatch!\n");
+        LogVerbose("    Written: 0x%016llX\n", pdptEntries[0]);
+        LogVerbose("    Read:    0x%016llX\n", pdptCheck[0]);
+        return 0;
+    }
+    LogVerbose("    PDPT verified\n");
+
+    // Verify PD[0][0] (first 2MB page mapping physical 0x0)
+    uint8_t pd0Verify[0x1000] = {0};
+    if (!ReadBytes(pdBaseAddr, 0x1000, pd0Verify)) {
+        LogVerbose("[-] Failed to read back PD[0]\n");
+        return 0;
+    }
+    uint64_t* pd0Check = (uint64_t*)pd0Verify;
+    uint64_t expectedPd0 = IOMMU_LARGE_PAGE | IOMMU_RW | IOMMU_PR;  // Physical 0x0
+    if (pd0Check[0] != expectedPd0) {
+        LogVerbose("[-] PD[0][0] read-back mismatch!\n");
+        LogVerbose("    Expected: 0x%016llX\n", expectedPd0);
+        LogVerbose("    Read:     0x%016llX\n", pd0Check[0]);
+        return 0;
+    }
+    LogVerbose("    PD[0] verified\n");
+
+    // Summary
+    int totalPages = 2 + numGbToMap;
+    LogVerbose("[+] Page tables built and verified successfully\n");
+    LogVerbose("    Total: %d pages (%d KB)\n", totalPages, totalPages * 4);
+    LogVerbose("    Mapped: %d GB\n", numGbToMap);
 
     return pml4Addr;
 }
 
-//-----------------------------------------------------------------------------
-// Preemptive Protection
-//-----------------------------------------------------------------------------
+//=============================================================================
+// Verification Helpers
+//=============================================================================
 
-bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
-    LogUI("[*] Applying protection...\n");
-    LogVerbose("\n============================================================\n");
-    LogVerbose("  Preemptive Protection\n");
-    LogVerbose("============================================================\n");
-    LogVerbose("  MMIO Base: 0x%016llX\n", mmioBase);
-    LogVerbose("  Device ID: 0x%04X\n", deviceId);
-    LogVerbose("============================================================\n\n");
+bool DMAReaper::VerifyPageTables(uint64_t pageTableRoot, int numGbToMap) {
+    LogVerbose("[*] Verifying page tables...\n");
 
-    // Step 1: Get Device Table Base
-    LogVerbose("[*] Step 1: Locating Device Table Base...\n");
-    uint64_t deviceTableBase = GetDeviceTableBase(mmioBase);
-    if (deviceTableBase == 0) {
-        LogUI("[-] Failed to locate device table\n");
-        LogVerbose("[-] Failed to get Device Table Base\n");
-        return false;
-    }
-    LogVerbose("[+] Device Table Base: 0x%016llX\n\n", deviceTableBase);
+    // Calculate expected addresses
+    uint64_t pdptAddr = pageTableRoot + 0x1000;
+    uint64_t pdBaseAddr = pageTableRoot + 0x2000;
 
-    // Step 2: Read current DTE
-    LogVerbose("[*] Step 2: Reading current DTE...\n");
-    AMD_DEVICE_TABLE_ENTRY currentDte;
-    if (!ReadDeviceTableEntry(deviceTableBase, deviceId, currentDte)) {
-        LogVerbose("[-] Failed to read current DTE\n");
-        return false;
-    }
-
-    bool currentValid = (currentDte.qword0 & 0x1) != 0;
-    int currentMode = (currentDte.qword0 >> 9) & 0x7;
-    uint64_t currentRoot = currentDte.qword0 & 0x000FFFFFFFFFF000ULL;
-
-    LogVerbose("[+] Current DTE: Valid=%s, Mode=%d, Root=0x%016llX\n\n",
-          currentValid ? "YES" : "NO", currentMode, currentRoot);
-
-    // Step 3: Find memory for page tables
-    LogVerbose("[*] Step 3: Finding memory for page tables...\n");
-    uint64_t tableMemory = FindUnusedPhysicalMemory();
-    if (tableMemory == 0) {
-        LogVerbose("[-] Failed to find unused memory\n");
-        return false;
-    }
-
-    // Step 4: Build identity-mapped page tables
-    LogUI("[*] Building page tables...\n");
-    LogVerbose("[*] Step 4: Building page tables...\n");
-    uint64_t pageTableRoot = BuildIdentityPageTables(tableMemory);
-    if (pageTableRoot == 0) {
-        LogUI("[-] Failed to build page tables\n");
-        LogVerbose("[-] Failed to build page tables\n");
-        return false;
-    }
-    LogVerbose("[+] Page tables at: 0x%016llX\n\n", pageTableRoot);
-
-    // Step 5: Create new DTE
-    LogVerbose("[*] Step 5: Creating new DTE...\n");
-    AMD_DEVICE_TABLE_ENTRY newDte;
-    newDte.qword0 = 0x6000000000000000ULL |
-                    (pageTableRoot & 0x000FFFFFFFFFF000ULL) |
-                    (4ULL << 9) |  // Mode = 4 (4-level paging)
-                    0x3;           // Valid=1, TV=1
-    newDte.qword1 = currentDte.qword1 != 0 ? currentDte.qword1 : 0x0000010000000001ULL;
-    newDte.qword2 = currentDte.qword2;
-    newDte.qword3 = 0;
-
-    // Step 6: Write new DTE
-    LogUI("[*] Configuring device...\n");
-    LogVerbose("[*] Step 6: Writing new DTE...\n");
-    if (!WriteDeviceTableEntry(deviceTableBase, deviceId, newDte)) {
-        LogUI("[-] Failed to configure device\n");
-        LogVerbose("[-] Failed to write DTE\n");
-        return false;
-    }
-
-    // Reinforce DTE write
-    for (int i = 0; i < 10; i++) {
-        WriteDeviceTableEntry(deviceTableBase, deviceId, newDte);
-        Sleep(5);
-    }
-    LogVerbose("[+] DTE written successfully\n\n");
-
-    // Step 7: Verify DTE
-    LogVerbose("[*] Step 7: Verifying DTE...\n");
-    AMD_DEVICE_TABLE_ENTRY verifyDte;
-    bool verified = false;
-    if (ReadDeviceTableEntry(deviceTableBase, deviceId, verifyDte)) {
-        uint64_t verifyRoot = verifyDte.qword0 & 0x000FFFFFFFFFF000ULL;
-        int verifyMode = (verifyDte.qword0 >> 9) & 0x7;
-        bool verifyValid = (verifyDte.qword0 & 0x1) != 0;
-        bool verifyTV = (verifyDte.qword0 & 0x2) != 0;
-
-        LogVerbose("    Read back DTE:\n");
-        LogVerbose("      qword0: 0x%016llX\n", verifyDte.qword0);
-        LogVerbose("      qword1: 0x%016llX\n", verifyDte.qword1);
-        LogVerbose("      Valid: %s, TV: %s, Mode: %d\n",
-                  verifyValid ? "YES" : "NO",
-                  verifyTV ? "YES" : "NO",
-                  verifyMode);
-        LogVerbose("      Page Table Root: 0x%016llX\n", verifyRoot);
-
-        if (verifyRoot == pageTableRoot && verifyMode == 4 && verifyValid && verifyTV) {
-            LogVerbose("[+] DTE verification PASSED!\n\n");
-            verified = true;
-        } else {
-            LogVerbose("[!] WARNING: DTE values unexpected!\n");
-            LogVerbose("    Expected Root: 0x%016llX, Got: 0x%016llX\n", pageTableRoot, verifyRoot);
-            LogVerbose("    Expected Mode: 4, Got: %d\n", verifyMode);
-        }
-    } else {
-        LogVerbose("[-] Failed to read back DTE for verification!\n");
-    }
-
-    // Step 8: Verify page tables
-    LogVerbose("[*] Step 8: Verifying page tables...\n");
-    bool pageTableVerified = false;
-
-    // Read back and verify PML4
-    uint8_t pml4Verify[0x1000] = {0};
-    if (ReadBytes(pageTableRoot, 0x1000, pml4Verify)) {
-        uint64_t* pml4Entries = (uint64_t*)pml4Verify;
-        uint64_t expectedPdpt = (pageTableRoot + 0x1000) | ((1ULL << 0) | (1ULL << 61) | (1ULL << 62));
-
-        if (pml4Entries[0] == expectedPdpt) {
-            LogVerbose("    PML4[0] verification PASSED (0x%016llX)\n", pml4Entries[0]);
-
-            // Verify PDPT
-            uint64_t pdptAddr = pml4Entries[0] & 0x000FFFFFFFFFF000ULL;
-            uint8_t pdptVerify[0x1000] = {0};
-            if (ReadBytes(pdptAddr, 0x1000, pdptVerify)) {
-                uint64_t* pdptEntries = (uint64_t*)pdptVerify;
-                int validEntries = 0;
-                for (int i = 0; i < 512 && pdptEntries[i] != 0; i++) {
-                    if (pdptEntries[i] & 0x1) validEntries++;
-                }
-                LogVerbose("    PDPT verification: %d valid entries found\n", validEntries);
-
-                // Verify first PD entry
-                if (validEntries > 0) {
-                    uint64_t pd0Addr = pdptEntries[0] & 0x000FFFFFFFFFF000ULL;
-                    uint8_t pd0Verify[0x1000] = {0};
-                    if (ReadBytes(pd0Addr, 0x1000, pd0Verify)) {
-                        uint64_t* pd0Entries = (uint64_t*)pd0Verify;
-                        // First PD entry should map physical address 0
-                        uint64_t expectedPd0 = 0x0 | (1ULL << 0) | (1ULL << 61) | (1ULL << 62) | (1ULL << 7);
-                        if (pd0Entries[0] == expectedPd0) {
-                            LogVerbose("    PD[0][0] verification PASSED (maps 0x0)\n");
-                            pageTableVerified = true;
-                        } else {
-                            LogVerbose("    PD[0][0] unexpected: 0x%016llX (expected 0x%016llX)\n",
-                                      pd0Entries[0], expectedPd0);
-                        }
-                    }
-                }
-            }
-        } else {
-            LogVerbose("    PML4[0] mismatch: got 0x%016llX, expected 0x%016llX\n",
-                      pml4Entries[0], expectedPdpt);
-        }
-    } else {
-        LogVerbose("[-] Failed to read back PML4 for verification!\n");
-    }
-
-    if (pageTableVerified) {
-        LogVerbose("[+] Page table verification PASSED!\n\n");
-    } else {
-        LogVerbose("[!] Page table verification FAILED or incomplete\n\n");
-    }
-
-    LogVerbose("\n============================================================\n");
-    LogVerbose("  Preemptive Protection Complete\n");
-    LogVerbose("============================================================\n");
-    LogVerbose("  DTE Verified: %s\n", verified ? "YES" : "NO");
-    LogVerbose("  Page Tables Verified: %s\n", pageTableVerified ? "YES" : "NO");
-    LogVerbose("  Page Table Root: 0x%016llX\n", pageTableRoot);
-    LogVerbose("  Device ID: 0x%04X\n", deviceId);
-    LogVerbose("============================================================\n\n");
-
-    return verified && pageTableVerified;
-}
-
-//-----------------------------------------------------------------------------
-// Device Table Scanning
-//-----------------------------------------------------------------------------
-
-bool DMAReaper::AnalyzePageTableRanges(uint64_t pageTableRoot, int pagingMode) {
-    if (pagingMode == 0 || pageTableRoot == 0) {
-        LogVerbose("  Passthrough mode - all memory accessible\n");
-        return true;
-    }
-
-    // Use RAM size from device.info (already passed via config)
-    uint64_t ramGigabytes = m_config.ramSizeGB;
-    if (ramGigabytes == 0) {
-        ramGigabytes = 64;  // Default fallback
-    }
-
-    // Cap at 512GB (one PML4 entry covers 512GB)
-    if (ramGigabytes > 512) ramGigabytes = 512;
-
-    LogVerbose("  Using RAM size from device.info: %llu GB\n", ramGigabytes);
-
-    // Read PML4
-    uint8_t pml4Data[0x1000];
+    // Verify PML4
+    uint8_t pml4Data[0x1000] = {0};
     if (!ReadBytes(pageTableRoot, 0x1000, pml4Data)) {
-        LogVerbose("  [-] Failed to read PML4\n");
+        LogVerbose("[-] Failed to read PML4\n");
         return false;
     }
 
     uint64_t* pml4Entries = (uint64_t*)pml4Data;
+    uint64_t expectedPml4 = (pdptAddr & ADDR_MASK_4K) | NEXT_LEVEL_PDPT | IOMMU_RW | IOMMU_PR;
 
-    if (!(pml4Entries[0] & 0x1)) {
-        LogVerbose("  BLOCKED: All memory (PML4[0] not present)\n");
-        LogVerbose("\n  Allowed RAM Regions: NONE\n");
-        return true;
+    if (pml4Entries[0] != expectedPml4) {
+        LogVerbose("[-] PML4[0] mismatch: 0x%016llX (expected 0x%016llX)\n",
+                  pml4Entries[0], expectedPml4);
+        return false;
     }
+    LogVerbose("    PML4[0] OK\n");
 
-    uint64_t pdptAddr = pml4Entries[0] & 0x000FFFFFFFFFF000ULL;
-    uint8_t pdptData[0x1000];
+    // Verify PDPT
+    uint8_t pdptData[0x1000] = {0};
     if (!ReadBytes(pdptAddr, 0x1000, pdptData)) {
-        LogVerbose("  [-] Failed to read PDPT\n");
+        LogVerbose("[-] Failed to read PDPT\n");
         return false;
     }
 
     uint64_t* pdptEntries = (uint64_t*)pdptData;
-
-    // Collect allowed and blocked ranges
-    struct MemRange {
-        uint64_t start;
-        uint64_t end;
-        bool allowed;
-        bool ir;  // IO Read
-        bool iw;  // IO Write
-    };
-    std::vector<MemRange> ranges;
-
-    uint64_t totalAllowedGB = 0;
-    uint64_t totalBlockedGB = 0;
-
-    // Scan PDPT entries (each covers 1GB)
-    for (uint64_t gb = 0; gb < ramGigabytes && gb < 512; gb++) {
-        uint64_t entry = pdptEntries[gb];
-        bool present = (entry & 0x1) != 0;
-        bool ir = (entry & (1ULL << 61)) != 0;
-        bool iw = (entry & (1ULL << 62)) != 0;
-
-        uint64_t startAddr = gb * 0x40000000ULL;  // 1GB per entry
-        uint64_t endAddr = startAddr + 0x40000000ULL - 1;
-
-        if (present) {
-            totalAllowedGB++;
-            // Merge with previous range if same type
-            if (!ranges.empty() && ranges.back().allowed &&
-                ranges.back().ir == ir && ranges.back().iw == iw &&
-                ranges.back().end + 1 == startAddr) {
-                ranges.back().end = endAddr;
-            } else {
-                ranges.push_back({startAddr, endAddr, true, ir, iw});
-            }
-        } else {
-            totalBlockedGB++;
-            // Merge with previous blocked range
-            if (!ranges.empty() && !ranges.back().allowed &&
-                ranges.back().end + 1 == startAddr) {
-                ranges.back().end = endAddr;
-            } else {
-                ranges.push_back({startAddr, endAddr, false, false, false});
-            }
-        }
+    int validPdptEntries = 0;
+    for (int i = 0; i < 512 && pdptEntries[i] != 0; i++) {
+        if (pdptEntries[i] & IOMMU_PR) validPdptEntries++;
     }
 
-    // Print summary
-    LogVerbose("\n  Summary: ALLOWED %llu GB, BLOCKED %llu GB\n", totalAllowedGB, totalBlockedGB);
+    if (validPdptEntries < numGbToMap) {
+        LogVerbose("[-] PDPT has only %d entries (need %d)\n", validPdptEntries, numGbToMap);
+        return false;
+    }
+    LogVerbose("    PDPT OK (%d entries)\n", validPdptEntries);
 
-    // Print detailed allowed regions
-    LogVerbose("\n  ============================================================\n");
-    LogVerbose("  ALLOWED RAM Regions (device can access):\n");
-    LogVerbose("  ============================================================\n");
-
-    bool hasAllowed = false;
-    for (const auto& r : ranges) {
-        if (r.allowed) {
-            hasAllowed = true;
-            uint64_t sizeBytes = r.end - r.start + 1;
-            uint64_t sizeMB = sizeBytes / (1024 * 1024);
-            uint64_t sizeGB = sizeBytes / (1024 * 1024 * 1024);
-
-            if (sizeGB > 0) {
-                LogVerbose("    0x%012llX - 0x%012llX  (%llu GB)  [R:%s W:%s]\n",
-                    r.start, r.end, sizeGB,
-                    r.ir ? "YES" : "NO", r.iw ? "YES" : "NO");
-            } else {
-                LogVerbose("    0x%012llX - 0x%012llX  (%llu MB)  [R:%s W:%s]\n",
-                    r.start, r.end, sizeMB,
-                    r.ir ? "YES" : "NO", r.iw ? "YES" : "NO");
-            }
-        }
+    // Verify first PD entry
+    uint8_t pd0Data[0x1000] = {0};
+    if (!ReadBytes(pdBaseAddr, 0x1000, pd0Data)) {
+        LogVerbose("[-] Failed to read PD[0]\n");
+        return false;
     }
 
-    if (!hasAllowed) {
-        LogVerbose("    NONE - All memory blocked!\n");
+    uint64_t* pd0Entries = (uint64_t*)pd0Data;
+    uint64_t expectedPd0 = IOMMU_LARGE_PAGE | IOMMU_RW | IOMMU_PR;  // Maps physical 0x0
+
+    if (pd0Entries[0] != expectedPd0) {
+        LogVerbose("[-] PD[0][0] mismatch: 0x%016llX (expected 0x%016llX)\n",
+                  pd0Entries[0], expectedPd0);
+        return false;
     }
+    LogVerbose("    PD[0][0] OK (maps 0x0)\n");
 
-    // Print detailed blocked regions
-    LogVerbose("\n  ============================================================\n");
-    LogVerbose("  BLOCKED RAM Regions (device cannot access):\n");
-    LogVerbose("  ============================================================\n");
-
-    bool hasBlocked = false;
-    for (const auto& r : ranges) {
-        if (!r.allowed) {
-            hasBlocked = true;
-            uint64_t sizeBytes = r.end - r.start + 1;
-            uint64_t sizeMB = sizeBytes / (1024 * 1024);
-            uint64_t sizeGB = sizeBytes / (1024 * 1024 * 1024);
-
-            if (sizeGB > 0) {
-                LogVerbose("    0x%012llX - 0x%012llX  (%llu GB)\n",
-                    r.start, r.end, sizeGB);
-            } else {
-                LogVerbose("    0x%012llX - 0x%012llX  (%llu MB)\n",
-                    r.start, r.end, sizeMB);
-            }
-        }
-    }
-
-    if (!hasBlocked) {
-        LogVerbose("    NONE - All memory allowed (full access)!\n");
-    }
-
+    LogVerbose("[+] Page table verification passed\n");
     return true;
 }
 
-bool DMAReaper::ScanDeviceTable(uint64_t deviceTableBase) {
-    LogVerbose("Scanning for PROTECTED devices (Bus 0-10)...\n\n");
-
-    int protectedDevices = 0;
-    std::set<uint64_t> seenPageTableRoots;
-
-    struct ProtectedDevice {
-        uint16_t deviceId;
-        uint8_t bus, dev, func;
-        int pagingMode;
-        uint64_t pageTableRoot;
-    };
-    std::vector<ProtectedDevice> protectedList;
-
-    for (uint16_t deviceId = 0x0000; deviceId <= 0x0AFF; deviceId++) {
-        AMD_DEVICE_TABLE_ENTRY dte;
-        if (!ReadDeviceTableEntry(deviceTableBase, deviceId, dte)) {
-            continue;
-        }
-
-        bool valid = (dte.qword0 & 0x1) != 0;
-        if (!valid) continue;
-
-        bool translationValid = (dte.qword0 & 0x2) != 0;
-        int pagingMode = (dte.qword0 >> 9) & 0x7;
-        uint64_t pageTableRoot = dte.qword0 & 0x000FFFFFFFFFF000ULL;
-
-        if (translationValid && pagingMode > 0 && pageTableRoot != 0) {
-            ProtectedDevice pd;
-            pd.deviceId = deviceId;
-            pd.bus = (deviceId >> 8) & 0xFF;
-            pd.dev = (deviceId >> 3) & 0x1F;
-            pd.func = deviceId & 0x07;
-            pd.pagingMode = pagingMode;
-            pd.pageTableRoot = pageTableRoot;
-
-            protectedList.push_back(pd);
-            protectedDevices++;
-        }
+bool DMAReaper::VerifyDte(uint64_t deviceTableBase, uint16_t deviceId, uint64_t expectedRoot) {
+    AMD_DEVICE_TABLE_ENTRY dte;
+    if (!ReadDeviceTableEntry(deviceTableBase, deviceId, dte)) {
+        LogVerbose("[-] Failed to read DTE\n");
+        return false;
     }
 
-    if (protectedDevices == 0) {
-        LogVerbose("[+] No protected devices found - all devices have passthrough access!\n");
+    bool valid = (dte.qword0 & DTE_V) != 0;
+    bool tv = (dte.qword0 & DTE_TV) != 0;
+    int mode = (dte.qword0 >> DTE_MODE_SHIFT) & 0x7;
+    uint64_t root = dte.qword0 & ADDR_MASK_4K;
+    bool ir = (dte.qword0 & DTE_IR) != 0;
+    bool iw = (dte.qword0 & DTE_IW) != 0;
+
+    LogVerbose("    DTE: V=%d, TV=%d, Mode=%d, IR=%d, IW=%d\n", valid, tv, mode, ir, iw);
+    LogVerbose("    Root: 0x%016llX (expected: 0x%016llX)\n", root, expectedRoot);
+
+    if (!valid || !tv || mode != 4 || !ir || !iw || root != expectedRoot) {
+        LogVerbose("[-] DTE verification failed\n");
+        return false;
+    }
+
+    LogVerbose("[+] DTE verification passed\n");
+    return true;
+}
+
+//=============================================================================
+// Check If Already Configured
+//=============================================================================
+
+bool DMAReaper::IsAlreadyConfigured(uint64_t deviceTableBase, uint16_t deviceId, uint64_t mmioBase) {
+    LogVerbose("[*] Checking if already configured...\n");
+
+    // Read current DTE
+    AMD_DEVICE_TABLE_ENTRY dte;
+    if (!ReadDeviceTableEntry(deviceTableBase, deviceId, dte)) {
+        LogVerbose("    Cannot read DTE\n");
+        return false;
+    }
+
+    // Check DTE fields
+    bool valid = (dte.qword0 & DTE_V) != 0;
+    bool tv = (dte.qword0 & DTE_TV) != 0;
+    int mode = (dte.qword0 >> DTE_MODE_SHIFT) & 0x7;
+    uint64_t root = dte.qword0 & ADDR_MASK_4K;
+    bool ir = (dte.qword0 & DTE_IR) != 0;
+    bool iw = (dte.qword0 & DTE_IW) != 0;
+
+    LogVerbose("    Current DTE: V=%d, TV=%d, Mode=%d, IR=%d, IW=%d\n",
+              valid, tv, mode, ir, iw);
+    LogVerbose("    Root: 0x%016llX\n", root);
+
+    // Expected configuration
+    uint64_t expectedRoot = FindPageTableLocation(deviceTableBase, mmioBase);
+
+    if (!valid || !tv || mode != 4 || !ir || !iw || root != expectedRoot) {
+        LogVerbose("    Not configured yet\n");
+        return false;
+    }
+
+    // Verify page tables
+    int numGbToMap = (int)m_config.ramSizeGB;
+    if (numGbToMap > 512) numGbToMap = 512;
+
+    if (!VerifyPageTables(root, numGbToMap)) {
+        LogVerbose("    Page tables invalid\n");
+        return false;
+    }
+
+    LogVerbose("[+] Already configured correctly\n");
+    return true;
+}
+
+//=============================================================================
+// Preemptive Protection (Main Entry Point)
+//=============================================================================
+
+bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
+    LogUI("[*] Applying protection...\n");
+    LogVerbose("\n============================================================\n");
+    LogVerbose("  IOMMU Configuration\n");
+    LogVerbose("============================================================\n");
+    LogVerbose("  MMIO Base: 0x%016llX\n", mmioBase);
+    LogVerbose("  Device ID: 0x%04X (Bus %d, Dev %d, Func %d)\n",
+              deviceId,
+              (deviceId >> 8) & 0xFF,
+              (deviceId >> 3) & 0x1F,
+              deviceId & 0x07);
+    LogVerbose("  RAM Size:  %llu GB\n", m_config.ramSizeGB);
+    LogVerbose("============================================================\n\n");
+
+    //-------------------------------------------------------------------------
+    // Step 1: Get Device Table Base
+    //-------------------------------------------------------------------------
+    LogVerbose("[*] Step 1: Locating Device Table...\n");
+    uint64_t deviceTableBase = GetDeviceTableBase(mmioBase);
+    if (deviceTableBase == 0) {
+        LogUI("[-] Failed to locate device table\n");
+        return false;
+    }
+    LogVerbose("    Device Table Base: 0x%016llX\n\n", deviceTableBase);
+
+    //-------------------------------------------------------------------------
+    // Step 2: Check if already configured
+    //-------------------------------------------------------------------------
+    LogVerbose("[*] Step 2: Checking current state...\n");
+    if (IsAlreadyConfigured(deviceTableBase, deviceId, mmioBase)) {
+        LogUI("[+] Device already configured!\n");
         return true;
     }
+    LogVerbose("\n");
 
+    //-------------------------------------------------------------------------
+    // Step 3: Find page table location
+    //-------------------------------------------------------------------------
+    LogVerbose("[*] Step 3: Finding page table location...\n");
+    uint64_t tableMemory = FindPageTableLocation(deviceTableBase, mmioBase);
+    if (tableMemory == 0) {
+        LogVerbose("[-] Failed to find page table location\n");
+        return false;
+    }
+    LogVerbose("\n");
+
+    //-------------------------------------------------------------------------
+    // Step 4: Build page tables
+    //-------------------------------------------------------------------------
+    LogUI("[*] Building page tables...\n");
+    LogVerbose("[*] Step 4: Building identity page tables...\n");
+    uint64_t pageTableRoot = BuildIdentityPageTables(tableMemory);
+    if (pageTableRoot == 0) {
+        LogUI("[-] Failed to build page tables\n");
+        return false;
+    }
+    LogVerbose("\n");
+
+    //-------------------------------------------------------------------------
+    // Step 5: Create and write DTE
+    //-------------------------------------------------------------------------
+    LogUI("[*] Configuring device...\n");
+    LogVerbose("[*] Step 5: Creating DTE...\n");
+
+    // Read current DTE for qword1/qword2 preservation
+    AMD_DEVICE_TABLE_ENTRY currentDte;
+    ReadDeviceTableEntry(deviceTableBase, deviceId, currentDte);
+
+    // Build new DTE per AMD IOMMU Specification
+    //
+    // qword0: [62]=IW, [61]=IR, [51:12]=PageTableRoot, [11:9]=Mode, [1]=TV, [0]=V
+    // qword1: [17]=SE, [16]=I, [15:0]=DomainID
+    //
+    AMD_DEVICE_TABLE_ENTRY newDte;
+    newDte.qword0 = DTE_IW | DTE_IR |                    // Read+Write permission
+                    (pageTableRoot & ADDR_MASK_4K) |     // Page table root pointer
+                    DTE_MODE_4LEVEL |                    // 4-level paging (Mode=4)
+                    DTE_TV | DTE_V;                      // Translation valid, Entry valid
+
+    // qword1: Use existing if valid, otherwise set Domain ID = 1, enable IOTLB
+    if (currentDte.qword1 != 0) {
+        newDte.qword1 = currentDte.qword1;
+    } else {
+        // Domain ID = 1 (bits [15:0]), I = 1 (enable IOTLB caching)
+        newDte.qword1 = (1ULL << DTE_DOMID_SHIFT) | DTE_I;
+    }
+
+    newDte.qword2 = currentDte.qword2;  // Preserve interrupt remapping settings
+    newDte.qword3 = 0;                   // Reserved
+
+    LogVerbose("    New DTE qword0: 0x%016llX\n", newDte.qword0);
+    LogVerbose("    New DTE qword1: 0x%016llX\n", newDte.qword1);
+
+    // Write DTE and verify
+    LogVerbose("[*] Step 6: Writing DTE...\n");
+
+    if (!WriteDeviceTableEntry(deviceTableBase, deviceId, newDte)) {
+        LogUI("[-] Failed to write DTE\n");
+        return false;
+    }
+
+    Sleep(10);  // Allow write to complete
+
+    // Read back and verify
+    AMD_DEVICE_TABLE_ENTRY readBackDte;
+    if (!ReadDeviceTableEntry(deviceTableBase, deviceId, readBackDte)) {
+        LogUI("[-] Failed to read back DTE\n");
+        return false;
+    }
+
+    // Verify qword0 matches (most critical)
+    if (readBackDte.qword0 != newDte.qword0) {
+        LogVerbose("[-] DTE read-back mismatch!\n");
+        LogVerbose("    Expected: 0x%016llX\n", newDte.qword0);
+        LogVerbose("    Got:      0x%016llX\n", readBackDte.qword0);
+        LogUI("[-] DTE verification failed\n");
+        return false;
+    }
+
+    LogVerbose("    DTE written and verified\n\n");
+
+    //-------------------------------------------------------------------------
+    // Step 7: Verify
+    //-------------------------------------------------------------------------
+    LogVerbose("[*] Step 7: Verifying...\n");
+
+    int numGbToMap = (int)m_config.ramSizeGB;
+    if (numGbToMap > 512) numGbToMap = 512;
+
+    bool dteOk = VerifyDte(deviceTableBase, deviceId, pageTableRoot);
+    bool ptOk = VerifyPageTables(pageTableRoot, numGbToMap);
+
+    LogVerbose("\n============================================================\n");
+    LogVerbose("  Result\n");
     LogVerbose("============================================================\n");
-    LogVerbose("  Found %d PROTECTED devices:\n", protectedDevices);
+    LogVerbose("  DTE Verified:         %s\n", dteOk ? "YES" : "NO");
+    LogVerbose("  Page Tables Verified: %s\n", ptOk ? "YES" : "NO");
+    LogVerbose("  Page Table Root:      0x%016llX\n", pageTableRoot);
     LogVerbose("============================================================\n\n");
 
-    LogVerbose("DeviceID  Bus:Dev.Fn  Mode  PageTableRoot\n");
-    LogVerbose("----------------------------------------------------------\n");
-
-    for (const auto& pd : protectedList) {
-        LogVerbose("0x%04X    %02X:%02X.%X     %d     0x%016llX\n",
-              pd.deviceId, pd.bus, pd.dev, pd.func,
-              pd.pagingMode, pd.pageTableRoot);
+    if (dteOk && ptOk) {
+        LogUI("[+] Protection applied successfully!\n");
+        return true;
+    } else {
+        LogUI("[-] Verification failed\n");
+        return false;
     }
-    LogVerbose("----------------------------------------------------------\n");
-
-    // Analyze unique page table roots
-    for (const auto& pd : protectedList) {
-        if (seenPageTableRoots.find(pd.pageTableRoot) != seenPageTableRoots.end()) {
-            continue;
-        }
-        seenPageTableRoots.insert(pd.pageTableRoot);
-
-        LogVerbose("\n============================================================\n");
-        LogVerbose("  Page Table 0x%016llX (Mode=%d)\n", pd.pageTableRoot, pd.pagingMode);
-        LogVerbose("============================================================\n");
-
-        AnalyzePageTableRanges(pd.pageTableRoot, pd.pagingMode);
-    }
-
-    return true;
 }
 
-//-----------------------------------------------------------------------------
-// Diagnostic Scan - READ ONLY, no modifications
-//-----------------------------------------------------------------------------
+//=============================================================================
+// Auto-Detect DMA Device
+//=============================================================================
 
-bool DMAReaper::DiagnosticScan(uint64_t mmioBase, uint16_t targetDeviceId, DiagnosticResult* result) {
-    // Initialize result if provided
+bool DMAReaper::AutoDetectDmaDevice(uint64_t mmioBase, AutoDetectResult* result) {
+    LogVerbose("============================================================\n");
+    LogVerbose("  AUTO-DETECT DMA DEVICE\n");
+    LogVerbose("============================================================\n\n");
+    LogVerbose("[*] Testing devices by temporarily invalidating their DTE.\n");
+    LogVerbose("[*] The device that blocks our DMA is our board.\n\n");
+
     if (result) {
-        result->success = false;
-        result->targetIsPassthrough = false;
+        result->found = false;
+        result->deviceId = 0;
+        result->bus = 0;
+        result->device = 0;
+        result->function = 0;
     }
 
-    LogVerbose("============================================================\n");
-    LogVerbose("  DIAGNOSTIC MODE - Read Only Scan\n");
-    LogVerbose("============================================================\n\n");
-    LogVerbose("[*] This scan will NOT modify any IOMMU settings.\n");
-    LogVerbose("[*] Target Device ID: 0x%04X\n\n", targetDeviceId);
+    // Get device table base
+    uint64_t deviceTableBase = GetDeviceTableBase(mmioBase);
+    LogVerbose("[*] Device Table Base: 0x%016llX\n", deviceTableBase);
 
-    // Step 1: Read IOMMU MMIO registers
-    LogVerbose("============================================================\n");
-    LogVerbose("  Step 1: Reading IOMMU MMIO Registers\n");
-    LogVerbose("============================================================\n");
-    LogVerbose("    MMIO Base: 0x%016llX\n", mmioBase);
+    // Verify DMA is working
+    const uint64_t TEST_ADDR = 0x1000;
+    uint8_t testData[8];
 
-    try {
-        uint32_t devTableLow = ReadU32(mmioBase + AMD_IOMMU_MMIO::DEV_TABLE_BASE_LOW);
-        uint32_t devTableHigh = ReadU32(mmioBase + AMD_IOMMU_MMIO::DEV_TABLE_BASE_HIGH);
-        uint64_t deviceTableBase = ((uint64_t)devTableHigh << 32) | (devTableLow & 0xFFFFF000);
-        uint32_t tableSize = (devTableLow & 0x1FF) + 1;
+    if (!ReadBytes(TEST_ADDR, sizeof(testData), testData)) {
+        LogVerbose("[-] DMA not working - cannot read test address\n");
+        return false;
+    }
+    LogVerbose("[+] DMA read verified\n\n");
 
-        LogVerbose("    Device Table Base (raw low): 0x%08X\n", devTableLow);
-        LogVerbose("    Device Table Base (raw high): 0x%08X\n", devTableHigh);
-        LogVerbose("    Device Table Base: 0x%016llX\n", deviceTableBase);
-        LogVerbose("    Device Table Size: %d (covers %d devices)\n", tableSize, tableSize * 256);
+    //-------------------------------------------------------------------------
+    // Phase 1: Quick scan (Bus 1-15, Dev 0)
+    //-------------------------------------------------------------------------
+    LogVerbose("Phase 1: Quick scan (Bus 1-15, Dev 0)\n");
+    LogVerbose("----------------------------------------\n");
 
-        uint32_t controlReg = ReadU32(mmioBase + AMD_IOMMU_MMIO::CONTROL);
-        LogVerbose("    Control Register: 0x%08X\n", controlReg);
-        LogVerbose("      IOMMU Enabled: %s\n", (controlReg & 0x1) ? "YES" : "NO");
-        LogVerbose("      Translation Enabled: %s\n", (controlReg & 0x2) ? "YES" : "NO");
-        LogVerbose("      Event Log Enabled: %s\n", (controlReg & 0x4) ? "YES" : "NO");
+    for (int bus = 1; bus <= 15; bus++) {
+        uint16_t deviceId = (uint16_t)(bus << 8);
 
-        uint32_t cmdBufLow = ReadU32(mmioBase + AMD_IOMMU_MMIO::CMD_BUF_BASE_LOW);
-        uint32_t cmdBufHigh = ReadU32(mmioBase + AMD_IOMMU_MMIO::CMD_BUF_BASE_HIGH);
-        uint64_t cmdBufBase = ((uint64_t)cmdBufHigh << 32) | (cmdBufLow & 0xFFFFF000);
-        LogVerbose("    Command Buffer Base: 0x%016llX\n", cmdBufBase);
+        LogVerbose("[*] Testing Bus %d...", bus);
 
-        uint32_t eventLogLow = ReadU32(mmioBase + AMD_IOMMU_MMIO::EVENT_LOG_BASE_LOW);
-        uint32_t eventLogHigh = ReadU32(mmioBase + AMD_IOMMU_MMIO::EVENT_LOG_BASE_HIGH);
-        uint64_t eventLogBase = ((uint64_t)eventLogHigh << 32) | (eventLogLow & 0xFFFFF000);
-        LogVerbose("    Event Log Base: 0x%016llX\n\n", eventLogBase);
-
-        // Step 2: Read Target Device's DTE
-        LogVerbose("============================================================\n");
-        LogVerbose("  Step 2: Reading Target Device DTE (0x%04X)\n", targetDeviceId);
-        LogVerbose("============================================================\n");
-
-        uint8_t bus = (targetDeviceId >> 8) & 0xFF;
-        uint8_t dev = (targetDeviceId >> 3) & 0x1F;
-        uint8_t func = targetDeviceId & 0x07;
-        LogVerbose("    PCI Location: Bus %d, Device %d, Function %d\n", bus, dev, func);
-
-        AMD_DEVICE_TABLE_ENTRY dte;
-        if (ReadDeviceTableEntry(deviceTableBase, targetDeviceId, dte)) {
-            LogVerbose("    DTE Address: 0x%016llX\n", deviceTableBase + (uint64_t)targetDeviceId * 32);
-            LogVerbose("    qword0: 0x%016llX\n", dte.qword0);
-            LogVerbose("    qword1: 0x%016llX\n", dte.qword1);
-            LogVerbose("    qword2: 0x%016llX\n", dte.qword2);
-            LogVerbose("    qword3: 0x%016llX\n", dte.qword3);
-
-            bool valid = (dte.qword0 & 0x1) != 0;
-            bool translationValid = (dte.qword0 & 0x2) != 0;
-            int pagingMode = (dte.qword0 >> 9) & 0x7;
-            uint64_t pageTableRoot = dte.qword0 & 0x000FFFFFFFFFF000ULL;
-            bool irFlag = (dte.qword0 & (1ULL << 61)) != 0;
-            bool iwFlag = (dte.qword0 & (1ULL << 62)) != 0;
-
-            LogVerbose("\n    DTE Decoded:\n");
-            LogVerbose("      Valid (V): %s\n", valid ? "YES" : "NO");
-            LogVerbose("      Translation Valid (TV): %s\n", translationValid ? "YES" : "NO");
-            LogVerbose("      Paging Mode: %d", pagingMode);
-            switch(pagingMode) {
-                case 0: LogVerbose(" (Passthrough - no translation)\n"); break;
-                case 1: LogVerbose(" (1 level - max 2MB pages)\n"); break;
-                case 2: LogVerbose(" (2 levels - max 1GB pages)\n"); break;
-                case 3: LogVerbose(" (3 levels - max 512GB)\n"); break;
-                case 4: LogVerbose(" (4 levels - max 256TB)\n"); break;
-                default: LogVerbose(" (Unknown)\n"); break;
-            }
-            LogVerbose("      Page Table Root: 0x%016llX\n", pageTableRoot);
-            LogVerbose("      IR (IO Read): %s\n", irFlag ? "ALLOWED" : "BLOCKED");
-            LogVerbose("      IW (IO Write): %s\n", iwFlag ? "ALLOWED" : "BLOCKED");
-
-            // Determine protection status
-            LogVerbose("\n    Protection Status:\n");
-            if (!valid) {
-                LogVerbose("      [!] Device entry is NOT VALID\n");
-            } else if (!translationValid || pagingMode == 0) {
-                LogVerbose("      [+] PASSTHROUGH mode - DMA has full memory access\n");
-            } else {
-                LogVerbose("      [-] PROTECTED - DMA access is restricted via page tables\n");
-
-                // Analyze page tables if present
-                if (pageTableRoot != 0) {
-                    LogVerbose("\n    Page Table Analysis:\n");
-                    AnalyzePageTableRanges(pageTableRoot, pagingMode);
-                }
-            }
-        } else {
-            LogVerbose("    [-] Failed to read DTE for device 0x%04X\n", targetDeviceId);
+        // Read original DTE
+        AMD_DEVICE_TABLE_ENTRY originalDte;
+        if (!ReadDeviceTableEntry(deviceTableBase, deviceId, originalDte)) {
+            LogVerbose(" skip (read failed)\n");
+            continue;
         }
 
-        // Step 3: Scan all devices - dynamically determine range based on target device
-        uint8_t targetBus = (targetDeviceId >> 8) & 0xFF;
-        uint8_t maxBus = (targetBus > 16) ? targetBus + 2 : 16;  // Scan at least up to bus 16, or target + 2
-        uint16_t maxDevId = ((uint16_t)maxBus << 8) | 0xFF;
+        // Block DMA by creating valid DTE with no permissions (per AMD IOMMU spec)
+        // V=1, TV=1, Mode=000 (passthrough), IR=0, IW=0 (no read/write permissions)
+        // This reliably blocks DMA (V=0 allows passthrough per spec)
+        AMD_DEVICE_TABLE_ENTRY disabledDte;
+        disabledDte.qword0 = DTE_V | DTE_TV;  // Valid entry with Mode=000, no permissions
+        disabledDte.qword1 = originalDte.qword1;  // Preserve domain/IOTLB settings
+        disabledDte.qword2 = originalDte.qword2;  // Preserve interrupt remapping
+        disabledDte.qword3 = 0;
 
-        LogVerbose("\n============================================================\n");
-        LogVerbose("  Step 3: Scanning All Devices (Bus 0-%d)\n", maxBus - 1);
-        LogVerbose("============================================================\n\n");
+        if (!WriteDeviceTableEntry(deviceTableBase, deviceId, disabledDte)) {
+            LogVerbose(" skip (write failed)\n");
+            continue;
+        }
 
-        int totalDevices = 0;
-        int validDevices = 0;
-        int protectedDevices = 0;
-        int passthroughDevices = 0;
+        Sleep(50);  // Wait for IOMMU to process DTE change
 
-        struct DeviceInfo {
-            uint16_t deviceId;
-            uint8_t bus, dev, func;
-            bool valid;
-            bool translationValid;
-            int pagingMode;
-            uint64_t pageTableRoot;
-        };
-        std::vector<DeviceInfo> allDevices;
+        // Test if DMA still works - if it fails, this is our device
+        bool canReadAfterInvalidate = ReadBytes(TEST_ADDR, sizeof(testData), testData);
 
-        for (uint16_t devId = 0x0000; devId <= maxDevId; devId++) {
-            AMD_DEVICE_TABLE_ENTRY dteEntry;
-            if (!ReadDeviceTableEntry(deviceTableBase, devId, dteEntry)) {
+        // Restore original DTE immediately
+        WriteDeviceTableEntry(deviceTableBase, deviceId, originalDte);
+        Sleep(50);  // Wait for IOMMU to process DTE restore
+
+        // Verify restore by reading back the DTE and checking V flag
+        AMD_DEVICE_TABLE_ENTRY restoredDte;
+        bool restoreOk = ReadDeviceTableEntry(deviceTableBase, deviceId, restoredDte) &&
+                         (restoredDte.qword0 & DTE_V) == (originalDte.qword0 & DTE_V);
+
+        // Also verify DMA works again
+        bool canReadAfterRestore = ReadBytes(TEST_ADDR, sizeof(testData), testData);
+
+        if (!canReadAfterInvalidate) {
+            // This device blocked our DMA - it's our board!
+            if (restoreOk && canReadAfterRestore) {
+                LogVerbose(" FOUND! (restore OK)\n\n");
+                LogVerbose("[+] DMA Device: Bus %d, Dev 0, Func 0 (ID: 0x%04X)\n", bus, deviceId);
+
+                if (result) {
+                    result->found = true;
+                    result->deviceId = deviceId;
+                    result->bus = (uint8_t)bus;
+                    result->device = 0;
+                    result->function = 0;
+                }
+                return true;
+            } else {
+                // Found but restore failed - this is a problem
+                LogVerbose(" FOUND but restore FAILED! (flag=%d, dma=%d)\n", restoreOk, canReadAfterRestore);
+                LogVerbose("[-] WARNING: DTE restore failed for Bus %d\n", bus);
+                // Continue anyway - device will be re-enabled after reboot
+                if (result) {
+                    result->found = true;
+                    result->deviceId = deviceId;
+                    result->bus = (uint8_t)bus;
+                    result->device = 0;
+                    result->function = 0;
+                }
+                return true;
+            }
+        }
+
+        if (!restoreOk || !canReadAfterRestore) {
+            // Strange: wasn't our device but restore broke something
+            LogVerbose(" no (restore issue: flag=%d, dma=%d)\n", restoreOk, canReadAfterRestore);
+        } else {
+            LogVerbose(" no\n");
+        }
+    }
+
+    //-------------------------------------------------------------------------
+    // Phase 2: Extended scan (Bus 1-31, all devices)
+    //-------------------------------------------------------------------------
+    LogVerbose("\nPhase 2: Extended scan (Bus 1-31, Dev 0-31)\n");
+    LogVerbose("--------------------------------------------\n");
+
+    for (int bus = 1; bus <= 31; bus++) {
+        for (int dev = 0; dev <= 31; dev++) {
+            if (bus <= 15 && dev == 0) continue;  // Already tested
+
+            uint16_t deviceId = (uint16_t)((bus << 8) | (dev << 3));
+
+            LogVerbose("[*] Testing %02d:%02d...", bus, dev);
+
+            // Read original DTE
+            AMD_DEVICE_TABLE_ENTRY originalDte;
+            if (!ReadDeviceTableEntry(deviceTableBase, deviceId, originalDte)) {
+                LogVerbose(" skip\n");
                 continue;
             }
 
-            totalDevices++;
-            bool v = (dteEntry.qword0 & 0x1) != 0;
-            if (!v) continue;
+            // Block DMA by creating valid DTE with no permissions (per AMD IOMMU spec)
+            AMD_DEVICE_TABLE_ENTRY disabledDte;
+            disabledDte.qword0 = DTE_V | DTE_TV;  // Valid entry with Mode=000, no permissions
+            disabledDte.qword1 = originalDte.qword1;  // Preserve domain/IOTLB settings
+            disabledDte.qword2 = originalDte.qword2;  // Preserve interrupt remapping
+            disabledDte.qword3 = 0;
 
-            validDevices++;
-            bool tv = (dteEntry.qword0 & 0x2) != 0;
-            int pm = (dteEntry.qword0 >> 9) & 0x7;
-            uint64_t ptr = dteEntry.qword0 & 0x000FFFFFFFFFF000ULL;
-
-            DeviceInfo info;
-            info.deviceId = devId;
-            info.bus = (devId >> 8) & 0xFF;
-            info.dev = (devId >> 3) & 0x1F;
-            info.func = devId & 0x07;
-            info.valid = v;
-            info.translationValid = tv;
-            info.pagingMode = pm;
-            info.pageTableRoot = ptr;
-            allDevices.push_back(info);
-
-            if (tv && pm > 0 && ptr != 0) {
-                protectedDevices++;
-            } else {
-                passthroughDevices++;
+            if (!WriteDeviceTableEntry(deviceTableBase, deviceId, disabledDte)) {
+                LogVerbose(" skip\n");
+                continue;
             }
-        }
 
-        LogVerbose("Summary:\n");
-        LogVerbose("  Total DTEs scanned: %d\n", totalDevices);
-        LogVerbose("  Valid devices: %d\n", validDevices);
-        LogVerbose("  Protected devices: %d\n", protectedDevices);
-        LogVerbose("  Passthrough devices: %d\n\n", passthroughDevices);
+            Sleep(50);  // Wait for IOMMU to process DTE change
 
-        if (protectedDevices > 0) {
-            LogVerbose("Protected Devices:\n");
-            LogVerbose("DeviceID  Bus:Dev.Fn  Mode  PageTableRoot          Status\n");
-            LogVerbose("--------------------------------------------------------------------\n");
-            for (const auto& info : allDevices) {
-                if (info.translationValid && info.pagingMode > 0 && info.pageTableRoot != 0) {
-                    const char* marker = (info.deviceId == targetDeviceId) ? " <-- TARGET" : "";
-                    LogVerbose("0x%04X    %02X:%02X.%X     %d     0x%016llX  PROTECTED%s\n",
-                        info.deviceId, info.bus, info.dev, info.func,
-                        info.pagingMode, info.pageTableRoot, marker);
+            // Test if DMA still works
+            bool canReadAfterInvalidate = ReadBytes(TEST_ADDR, sizeof(testData), testData);
+
+            // Restore original DTE
+            WriteDeviceTableEntry(deviceTableBase, deviceId, originalDte);
+            Sleep(50);  // Wait for IOMMU to process DTE restore
+
+            // Verify restore by reading back V flag
+            AMD_DEVICE_TABLE_ENTRY restoredDte;
+            bool restoreOk = ReadDeviceTableEntry(deviceTableBase, deviceId, restoredDte) &&
+                             (restoredDte.qword0 & DTE_V) == (originalDte.qword0 & DTE_V);
+            bool canReadAfterRestore = ReadBytes(TEST_ADDR, sizeof(testData), testData);
+
+            if (!canReadAfterInvalidate) {
+                if (restoreOk && canReadAfterRestore) {
+                    LogVerbose(" FOUND! (restore OK)\n\n");
+                } else {
+                    LogVerbose(" FOUND! (restore failed - reboot needed)\n\n");
                 }
-            }
-            LogVerbose("--------------------------------------------------------------------\n");
-        }
+                LogVerbose("[+] DMA Device: Bus %d, Dev %d, Func 0 (ID: 0x%04X)\n", bus, dev, deviceId);
 
-        LogVerbose("\n============================================================\n");
-        LogVerbose("  Diagnostic Scan Complete\n");
-        LogVerbose("============================================================\n");
-
-        // Final verdict for target device - re-read its DTE for accurate status
-        AMD_DEVICE_TABLE_ENTRY targetDte;
-        bool targetProtected = false;
-        bool targetHasFullAccess = false;
-        if (ReadDeviceTableEntry(deviceTableBase, targetDeviceId, targetDte)) {
-            bool tv = (targetDte.qword0 & 0x2) != 0;
-            int pm = (targetDte.qword0 >> 9) & 0x7;
-            uint64_t ptr = targetDte.qword0 & 0x000FFFFFFFFFF000ULL;
-            targetProtected = tv && pm > 0 && ptr != 0;
-
-            // Check if it's "protected" but with full access (like your case)
-            if (targetProtected) {
-                // Check if all RAM is allowed
-                for (const auto& info : allDevices) {
-                    if (info.deviceId == targetDeviceId && info.pageTableRoot != 0) {
-                        // Already analyzed in Step 2 - the page tables allow 256GB
-                        // If paging mode 4 with full access, it's effectively passthrough
-                        break;
-                    }
+                if (result) {
+                    result->found = true;
+                    result->deviceId = deviceId;
+                    result->bus = (uint8_t)bus;
+                    result->device = (uint8_t)dev;
+                    result->function = 0;
                 }
+                return true;
             }
+
+            LogVerbose(" no\n");
         }
-
-        LogVerbose("\n  Target Device (0x%04X):\n", targetDeviceId);
-        if (targetProtected) {
-            LogVerbose("    Status: PROTECTED (page tables active)\n");
-            LogVerbose("    Note: Check 'Page Table Analysis' above to see actual allowed regions.\n");
-            LogVerbose("          If all RAM is allowed, protection is effectively passthrough.\n");
-        } else {
-            LogVerbose("    Status: PASSTHROUGH (no translation)\n");
-        }
-        LogVerbose("\n");
-
-        // Populate result if provided
-        if (result) {
-            result->success = true;
-            // Passthrough = no protection = device has full access = "normal" for DMA tool
-            result->targetIsPassthrough = !targetProtected;
-        }
-
-        return true;
-
-    } catch (const std::exception& e) {
-        LogVerbose("[-] Error during diagnostic scan: %s\n", e.what());
-        return false;
     }
+
+    LogVerbose("\n[-] DMA device not found\n");
+    return false;
 }
