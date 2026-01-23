@@ -20,6 +20,24 @@
 namespace {
     //-------------------------------------------------------------------------
     // DTE qword0 bits (Device Table Entry)
+    //|  Bits | Field                       | Meaning (per spec)                                                                                                                                                              |
+    //| ----: | -------------------------- - | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ - |
+    //|    63 | **Reserved * *| Must be 0; non - zero reported as an event when * *V = 1 * *. ([AMD Documentation][1])                                                                                                 |
+    //|    62 | **IW * *| I / O * *write * *permission(used with page - table perms; if Mode = 000b, this bit defines write permission). ([AMD Documentation][1])                                                |
+    //|    61 | **IR * *| I / O * *read * *permission(used with page - table perms; if Mode = 000b, this bit defines read permission). ([AMD Documentation][1])                                                  |
+    //| 60:58 | **GCR3 TRP[14:12] * *| Guest CR3 table root pointer upper bits(used when guest translation supported / enabled; otherwise must be 0). ([AMD Documentation][1])                                          |
+    //| 57 : 56 | **GLX * *| Guest CR3 table * *levels * *(00 = 1 - level, 01 = 2 - level, 10 = 3 - level, 11 = reserved).Ignored when * *GV = 0 * *; must be 0 if** GTSup = 0 * *. ([AMD Documentation][1])                         |
+    //|    55 | **GV * *| Guest translation valid : 0 = GPA→SPA only; 1 = guest translation active when PASID valid(uses GLX + GCR3 table root pointer).Must be 0 if** GTSup = 0 * *. ([AMD Documentation][1])   |
+    //|    54 | **GIoV * *| Guest I / O protection valid(treat no - PASID as PASID = 0 when enabled; requires GIoSup, etc.). ([AMD Documentation][1])                                                            |
+    //|    53 | **GPRP * *| Guest PPR auto - response includes PASID when request had PASID(requires EPHSup). ([AMD Documentation][1])                                                                       |
+    //|    52 | **PPR * *| Enables PRI Page - Request(PPR) requests; if disabled, PPR requests dropped and logged. ([AMD Documentation][1])                                                                 |
+    //| 51:12 | **Page Table Root Pointer * *| System physical address of the * *root page table * *for the device’s** GPA→SPA** translation; used only when translation enabled. ([AMD Documentation][1])                       |
+    //|  11:9 | **Mode * *| GPA→SPA paging depth : **000b disabled * *(SPA = GPA; access via IR / IW), ** 001b..110b = 1..6 levels**, **111b reserved * *(and can be event when V = 1, TV = 1). ([AMD Documentation][1]) |
+    //|   8 : 7 | **HAD * *| Host Access / Dirty update control(whether IOMMU sets Access / Dirty bits in host tables; depends on HASup / HDSup). ([AMD Documentation][1])                                        |
+    //|   6 : 2 | **Reserved * *| Non - zero reported as an event when * *V = 1 * *. ([AMD Documentation][1])                                                                                                            |
+    //|     1 | **TV * *| Translation info valid(covers IW / IR, root pointer, Mode, GV).Not meaningful when V = 0. ([AMD Documentation][1])                                                                |
+    //|     0 | **V * *| DTE valid(when 0, DTE bits[127:1] invalid; transactions not intercepted by interrupt remap are passed through). ([AMD Documentation][1]) |
+    //[1] : https ://docs.amd.com/api/khub/documents/GD6kOXjzWsek8QUbn_qMvg/content "AMD I/O Virtualization Technology (IOMMU) Specification, 48882"
     //-------------------------------------------------------------------------
     constexpr uint64_t DTE_V  = (1ULL << 0);             // bit 0:  Valid
     constexpr uint64_t DTE_TV = (1ULL << 1);             // bit 1:  Translation Valid
@@ -32,14 +50,64 @@ namespace {
     constexpr uint64_t DTE_IW = (1ULL << 62);            // bit 62: IO Write permission
 
     //-------------------------------------------------------------------------
-    // DTE qword1 bits
+    // DTE qword1 (bits 127:64) — translation/ATS + domain fields
     //-------------------------------------------------------------------------
+    //| Bits | Field | What it controls                                                                                                                                                                         |
+    //| ------: | ---------------------------------- - | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+    //| 127 : 107 | **GCR3 Table Root Pointer[51:31] * *| Guest CR3 table root pointer upper bits(used when guest translation active).                                                                                                            |
+    //|     106 | **SATS * *| Secure ATS(ATS requests processed as secure vs non - secure).                                                                                                                             |
+    //| 105 : 104 | **SysMgt * *| Handling of device - initiated accesses in the * system management address space * (block / forward / translate modes).                                                                          |
+    //|     103 | **EX * *| “Allow exclusion”(whether accesses to the IOMMU exclusion range bypass translation / access checks).                                                                                      |
+    //|     102 | **SD * *| Snoop - disable for IOMMU page - table walks for this device.                                                                                                                                |
+    //|     101 | **Cache * *| IOTLB cache hint for ATS translations(cache vs avoid caching).                                                                                                                          |
+    //|  100 : 99 | **IoCtl * *| Port I / O control(block / forward / translate - as - memory / reserved).                                                                                                                           |
+    //|      98 | **SA * *| Suppress * all * IO_PAGE_FAULT event logging for memory accesses from this device.                                                                                                         |
+    //|      97 | **SE * *| Suppress repeated IO_PAGE_FAULT logs(only first fault while cached).                                                                                                                    |
+    //|      96 | **I * *| ATS / IOTLB enable(controls response to ATS translation requests).                                                                                                                        |
+    //|   95 : 80 | **GCR3 Table Root Pointer[30:15] * *| Guest CR3 table root pointer lower bits(when guest translation supported / enabled).                                                                                                      |
+    //|   79 : 64 | **DomainID * *| Software - chosen domain tag used by the IOMMU to tag translation caches + event log entries; devices sharing a DomainID must share Mode / root pointer settings(or behavior is undefined). |
+
     // bits [15:0] (DTE[79:64]): Domain ID
     // bit 16 (DTE[80]): I (IOTLB enable)
     // bit 17 (DTE[81]): SE (Suppress I/O page fault events)
     constexpr uint64_t DTE_DOMID_SHIFT = 0;
     constexpr uint64_t DTE_I  = (1ULL << 16);            // IOTLB enable
     constexpr uint64_t DTE_SE = (1ULL << 17);            // Suppress page fault events
+
+    //-------------------------------------------------------------------------
+    // DTE qword2 (bits 191:128) — interrupt remapping controls + interrupt table pointer
+    //-------------------------------------------------------------------------
+    //| Bits | Field | What it controls                                                                                                                                                         |
+    //| ------: | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+    //|     191 | **Lint1Pass * *| Pass - through vs target - abort for LINT1(legacy PIC NMI) interrupt messages.                                                                                              |
+    //|     190 | **Lint0Pass * *| Pass - through vs target - abort for LINT0(legacy PIC ExtInt) interrupt messages.                                                                                           |
+    //| 189 : 188 | **IntCtl * *| Fixed / arbitrated interrupt handling : abort / forward unmapped / remap / reserved.If * *IntCtl = 10b**, interrupt - table root pointer must be valid; otherwise it’s ignored. |
+    //|     187 | **HPTMode * *| Host Page Table Mode hint(optimization hint; reserved if SATSSup = 0).                                                                                                    |
+    //|     186 | **NMIPass * *| Pass - through vs target - abort for NMI messages.                                                                                                                           |
+    //|     185 | **EIntPass * *| Pass - through vs target - abort for ExtInt messages.                                                                                                                        |
+    //|     184 | **InitPass * *| Pass - through vs target - abort for INIT messages.                                                                                                                          |
+    //| 183:182 | **GuestPagingMode * *| Guest page - table start level when guest translation enabled(Start Level 4 = PML4E, 5 = PML5E; others reserved).                                                             |
+    //| 181 : 180 | **Reserved * *| Must be 0.                                                                                                                                                               |
+    //| 179 : 134 | **Interrupt Table Root Pointer * *| SPA base of the device’s interrupt remapping table(only used when interrupt translation enabled); must be** 128 - byte aligned * *.                                         |
+    //|     133 | **IG * *| Ignore unmapped interrupts(suppresses IO_PAGE_FAULT event logging for interrupt messages).                                                                              |
+    //| 132:129 | **IntTabLen * *| Interrupt table length encoding(1 entry … up to 2048 entries; 11xxb reserved).                                                                                          |
+    //|     128 | **IV * *| Interrupt map valid(enables use of the interrupt - remapping portion). |
+
+    //-------------------------------------------------------------------------
+    // DTE qword3 (bits 255:192) — vIOMMU + guest IDs + attribute override
+    //-------------------------------------------------------------------------
+    //| Bits | Field | What it controls                                                                                          |
+    //| ------:     | ------------------ - | -------------------------------------------------------------------------------------------------------- - |
+    //| 255 : 248   | **SnoopAttribute * *| Used(when AttrV = 1) with guest PTE bits to help set the ATS “N / NoSnoop” behavior for guest ATS responses. |
+    //|     247     | **Mode0FC * *| FC override used when DTE.Mode = 0 for untranslated DMA + guest ATS requests(affects NoSnoop handling).    |
+    //|     246     | **AttrV * *| Attribute override valid for Mode0FC / SnoopAttribute(otherwise those fields must be 0).                   |
+    //|     245     | **Reserved * *| Must be 0 (reserved check behavior differs when SNPSup = 1).                                                |
+    //| 244 : 240   | **Reserved * *| Must be 0.                                                                                                |
+    //| 239 : 224   | **GuestID[15:0] * *| Host - assigned guest identifier(meaningful only when vIOMMU is enabled for the device).                   |
+    //| 223 : 208   | **GDeviceID[15:0] * *| Guest - assigned DeviceID for the device(can differ from host DeviceID).                                   |
+    //|     207     | **vImuEn * *| Device is assigned under a guest with IOMMU virtualization enabled(vIOMMU).                              |
+    //| 206 : 192   | **Reserved * *| Must be 0 (non - zero may be reported as an event when IV = 1 per the table text). |
+
 
     //-------------------------------------------------------------------------
     // Page Table Entry bits
@@ -991,10 +1059,14 @@ bool DMAReaper::AutoDetectDmaDevice(uint64_t mmioBase, AutoDetectResult* result)
             continue;
         }
 
-        // Disable device by clearing V flag only (set V=0)
-        // Keep all other fields intact - only change the valid bit
-        AMD_DEVICE_TABLE_ENTRY disabledDte = originalDte;
-        disabledDte.qword0 &= ~DTE_V;  // Clear V bit (bit 0)
+        // Block DMA by creating valid DTE with no permissions (per AMD IOMMU spec)
+        // V=1, TV=1, Mode=000 (passthrough), IR=0, IW=0 (no read/write permissions)
+        // This reliably blocks DMA (V=0 allows passthrough per spec)
+        AMD_DEVICE_TABLE_ENTRY disabledDte;
+        disabledDte.qword0 = DTE_V | DTE_TV;  // Valid entry with Mode=000, no permissions
+        disabledDte.qword1 = originalDte.qword1;  // Preserve domain/IOTLB settings
+        disabledDte.qword2 = originalDte.qword2;  // Preserve interrupt remapping
+        disabledDte.qword3 = 0;
 
         if (!WriteDeviceTableEntry(deviceTableBase, deviceId, disabledDte)) {
             LogVerbose(" skip (write failed)\n");
@@ -1077,9 +1149,12 @@ bool DMAReaper::AutoDetectDmaDevice(uint64_t mmioBase, AutoDetectResult* result)
                 continue;
             }
 
-            // Disable device by clearing V flag only
-            AMD_DEVICE_TABLE_ENTRY disabledDte = originalDte;
-            disabledDte.qword0 &= ~DTE_V;
+            // Block DMA by creating valid DTE with no permissions (per AMD IOMMU spec)
+            AMD_DEVICE_TABLE_ENTRY disabledDte;
+            disabledDte.qword0 = DTE_V | DTE_TV;  // Valid entry with Mode=000, no permissions
+            disabledDte.qword1 = originalDte.qword1;  // Preserve domain/IOTLB settings
+            disabledDte.qword2 = originalDte.qword2;  // Preserve interrupt remapping
+            disabledDte.qword3 = 0;
 
             if (!WriteDeviceTableEntry(deviceTableBase, deviceId, disabledDte)) {
                 LogVerbose(" skip\n");
