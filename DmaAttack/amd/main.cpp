@@ -5,9 +5,8 @@
  * Flow:
  * 1. Select device.info file (contains CPU type and RAM size)
  * 2. Click "检测可行性" to auto-detect DMA device PCI bus number
- * 3. If successful, save PCI info to device.info and enable other buttons
- * 4. Click "开始操作" to apply IOMMU bypass (after game instruction popup)
- * 5. Click "诊断" to check IOMMU protection status
+ * 3. If successful, save PCI info to device.info and enable start button
+ * 4. Click "开始操作" to apply IOMMU bypass
  */
 
 #pragma execution_character_set("utf-8")
@@ -39,7 +38,6 @@
 #define IDC_EDIT_FILE       1002
 #define IDC_BTN_DETECT      1003  // 检测可行性 (auto-detect)
 #define IDC_BTN_START       1004  // 开始操作
-#define IDC_BTN_DIAGNOSE    1005  // 诊断
 #define IDC_EDIT_LOG        1006
 #define WM_LOG_MESSAGE      (WM_USER + 1)
 #define WM_OPERATION_DONE   (WM_USER + 2)
@@ -49,7 +47,6 @@
 #define OP_DETECT_FAILED    2
 #define OP_START_SUCCESS    3
 #define OP_START_FAILED     4
-#define OP_DIAGNOSE_DONE    5
 
 static const wchar_t* APP_VERSION = L"1.0.0.1";
 static const wchar_t* APP_TITLE = L"HDC - 副机 v1.0.0.1";
@@ -64,7 +61,6 @@ static HWND g_hBtnSelect = nullptr;
 static HWND g_hEditFile = nullptr;
 static HWND g_hBtnDetect = nullptr;
 static HWND g_hBtnStart = nullptr;
-static HWND g_hBtnDiagnose = nullptr;
 static HWND g_hEditLog = nullptr;
 static HFONT g_hFont = nullptr;
 static std::string g_logBuffer;
@@ -299,9 +295,8 @@ static void UpdateButtonStates() {
     // 检测可行性: enabled if file loaded and AMD CPU
     EnableWindow(g_hBtnDetect, hasFile && isAmd && !g_running);
 
-    // 开始操作 and 诊断: enabled if file loaded, AMD CPU, and PCI info valid
+    // 开始操作: enabled if file loaded, AMD CPU, and PCI info valid
     EnableWindow(g_hBtnStart, hasFile && isAmd && hasPci && !g_running);
-    EnableWindow(g_hBtnDiagnose, hasFile && isAmd && hasPci && !g_running);
 
     // Select button
     EnableWindow(g_hBtnSelect, !g_running);
@@ -465,67 +460,6 @@ static void StartWorkerThread() {
     }
 }
 
-static void DiagnoseWorkerThread() {
-    {
-        std::lock_guard<std::mutex> lock(g_logMutex);
-        g_logBuffer.clear();
-    }
-
-    LogToFile("############################################################\n");
-    LogToFile("##              DIAGNOSTIC MODE (READ-ONLY)               ##\n");
-    LogToFile("############################################################\n\n");
-
-    LogToUI(L"诊断中...\r\n");
-
-    DMAReaper reaper;
-    DMAReaper::Config config;
-    config.verbose = true;
-    config.cpuType = DMAReaper::CpuType::AMD;
-    config.ramSizeGB = g_deviceConfig.ramSizeGB;
-    reaper.SetConfig(config);
-    reaper.SetLogCallback(OnLogMessage, nullptr);
-
-    if (!reaper.Initialize("fpga", nullptr)) {
-        LogToUI(L"连接失败\r\n");
-        EncryptAndSaveLog();
-        g_running = false;
-        PostMessage(g_hWnd, WM_OPERATION_DONE, OP_DIAGNOSE_DONE, 0);
-        return;
-    }
-
-    uint64_t mmioBase = reaper.FindIommuMmioBase();
-    if (mmioBase == 0) {
-        LogToUI(L"未找到IOMMU\r\n");
-        reaper.Close();
-        EncryptAndSaveLog();
-        g_running = false;
-        PostMessage(g_hWnd, WM_OPERATION_DONE, OP_DIAGNOSE_DONE, 0);
-        return;
-    }
-
-    uint16_t deviceId = ((g_deviceConfig.bus & 0xFF) << 8) |
-                        ((g_deviceConfig.device & 0x1F) << 3) |
-                        (g_deviceConfig.function & 0x07);
-
-    DMAReaper::DiagnosticResult diagResult;
-    bool success = reaper.DiagnosticScan(mmioBase, deviceId, &diagResult);
-    reaper.Close();
-
-    if (success) {
-        if (diagResult.targetIsPassthrough) {
-            LogToUI(L"情况正常\r\n");
-        } else {
-            LogToUI(L"情况不正常\r\n");
-        }
-    } else {
-        LogToUI(L"诊断失败\r\n");
-    }
-
-    EncryptAndSaveLog();
-    g_running = false;
-    PostMessage(g_hWnd, WM_OPERATION_DONE, OP_DIAGNOSE_DONE, 0);
-}
-
 //-----------------------------------------------------------------------------
 // Window Procedure
 //-----------------------------------------------------------------------------
@@ -594,6 +528,26 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         else if (LOWORD(wParam) == IDC_BTN_DETECT && HIWORD(wParam) == BN_CLICKED) {
             if (!g_running && g_deviceConfig.valid) {
+                // Check if PCI info already exists
+                if (g_deviceConfig.hasPciInfo()) {
+                    int result = MessageBoxW(hWnd,
+                        L"主机文件已经包含可行性信息，还要继续吗？",
+                        L"HDC - 副机",
+                        MB_YESNO | MB_ICONQUESTION);
+                    if (result != IDYES) {
+                        return 0;
+                    }
+                }
+
+                // Warning: must run in USB system
+                int result = MessageBoxW(hWnd,
+                    L"请确保主机在U盘系统，直接在Windows桌面运行此步骤可能导致意外。\n\n继续吗？",
+                    L"HDC - 副机",
+                    MB_YESNO | MB_ICONWARNING);
+                if (result != IDYES) {
+                    return 0;
+                }
+
                 g_running = true;
                 UpdateButtonStates();
                 SetWindowTextW(g_hEditLog, L"");
@@ -602,26 +556,10 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         else if (LOWORD(wParam) == IDC_BTN_START && HIWORD(wParam) == BN_CLICKED) {
             if (!g_running && g_deviceConfig.valid && g_deviceConfig.hasPciInfo()) {
-                // Show game instruction popup
-                int result = MessageBoxW(hWnd,
-                    L"请开始绿玩，直到直升飞机出现落地，退出游戏之后，点击这里的OK。",
-                    L"HDC - 副机",
-                    MB_OKCANCEL | MB_ICONINFORMATION);
-
-                if (result == IDOK) {
-                    g_running = true;
-                    UpdateButtonStates();
-                    SetWindowTextW(g_hEditLog, L"");
-                    std::thread(StartWorkerThread).detach();
-                }
-            }
-        }
-        else if (LOWORD(wParam) == IDC_BTN_DIAGNOSE && HIWORD(wParam) == BN_CLICKED) {
-            if (!g_running && g_deviceConfig.valid && g_deviceConfig.hasPciInfo()) {
                 g_running = true;
                 UpdateButtonStates();
                 SetWindowTextW(g_hEditLog, L"");
-                std::thread(DiagnoseWorkerThread).detach();
+                std::thread(StartWorkerThread).detach();
             }
         }
         return 0;
@@ -645,13 +583,11 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             g_deviceConfig.function = g_detectResult.function;
 
             if (SaveDeviceConfig(g_deviceFilePath.c_str(), g_deviceConfig)) {
-                // Show reboot warning
+                // Show success message - reboot to Windows
                 MessageBoxW(hWnd,
-                    L"检测成功！\n\n"
-                    L"请重启主机！这是必须的步骤。\n\n"
-                    L"重启后可以继续操作。",
+                    L"获取信息完毕，请重启主机回到Windows桌面。",
                     L"HDC - 副机",
-                    MB_OK | MB_ICONWARNING);
+                    MB_OK | MB_ICONINFORMATION);
 
                 // Update UI
                 std::wostringstream ss;
@@ -659,7 +595,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                 ss << L"PCI: Bus " << g_deviceConfig.bus
                    << L", Device " << g_deviceConfig.device
                    << L", Function " << g_deviceConfig.function << L"\r\n";
-                ss << L"\r\n配置已保存。请重启主机后继续操作。\r\n";
+                ss << L"\r\n配置已保存。请重启主机回到Windows桌面后继续操作。\r\n";
                 SetWindowTextW(g_hEditLog, ss.str().c_str());
             }
             break;
@@ -683,10 +619,6 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                 MB_OK | MB_ICONERROR);
             OpenFileExplorerToLog();
             break;
-
-        case OP_DIAGNOSE_DONE:
-            // No special popup for diagnose
-            break;
         }
 
         UpdateButtonStates();
@@ -704,14 +636,13 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         SetWindowPos(g_hEditFile, nullptr, margin, margin, w - margin*3 - btnW, editH, SWP_NOZORDER);
         SetWindowPos(g_hBtnSelect, nullptr, w - margin - btnW, margin, btnW, btnH, SWP_NOZORDER);
 
-        // Button row (2 buttons: 检测可行性, 开始操作) - 诊断 is hidden
+        // Button row (2 buttons: 检测可行性, 开始操作)
         int startY = margin + editH + margin;
         int btnSpacing = 10;
         int btnAreaWidth = w - margin*2;
         int singleBtnW = (btnAreaWidth - btnSpacing) / 2;
         SetWindowPos(g_hBtnDetect, nullptr, margin, startY, singleBtnW, btnH, SWP_NOZORDER);
         SetWindowPos(g_hBtnStart, nullptr, margin + singleBtnW + btnSpacing, startY, singleBtnW, btnH, SWP_NOZORDER);
-        // g_hBtnDiagnose is hidden, no need to position
 
         // Log edit box
         int logY = startY + btnH + margin;
@@ -795,14 +726,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         0, 0, 0, 0, g_hWnd, (HMENU)IDC_BTN_START, hInstance, nullptr
     );
     SendMessage(g_hBtnStart, WM_SETFONT, (WPARAM)g_hFont, TRUE);
-
-    // 诊断 button (DISABLED - hidden for now)
-    g_hBtnDiagnose = CreateWindow(
-        L"BUTTON", L"诊断",
-        WS_CHILD | BS_PUSHBUTTON | WS_DISABLED,  // Removed WS_VISIBLE
-        0, 0, 0, 0, g_hWnd, (HMENU)IDC_BTN_DIAGNOSE, hInstance, nullptr
-    );
-    SendMessage(g_hBtnDiagnose, WM_SETFONT, (WPARAM)g_hFont, TRUE);
 
     // Log edit box
     g_hEditLog = CreateWindowEx(
