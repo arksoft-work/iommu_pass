@@ -633,6 +633,7 @@ static void DiagnoseWorkerThread() {
     uint64_t totalBytes = g_deviceConfig.ramSizeGB * 1024ULL * 1024ULL * 1024ULL;
     uint64_t totalChunks = totalBytes / CHUNK_SIZE;
     uint64_t failedRegions = 0;
+    uint64_t failedChunks = 0;  // Count individual failed chunks for percentage
     uint64_t failStart = 0;
     bool inFailRegion = false;
     uint8_t testBuf[4096];  // Read 4KB at start of each 2MB chunk
@@ -659,6 +660,7 @@ static void DiagnoseWorkerThread() {
         bool readable = reaper.ReadBytes(addr, sizeof(testBuf), testBuf);
 
         if (!readable) {
+            failedChunks++;
             if (!inFailRegion) {
                 failStart = addr;
                 inFailRegion = true;
@@ -691,19 +693,29 @@ static void DiagnoseWorkerThread() {
 
     reaper.Close();
 
+    // Calculate readable percentage
+    uint64_t scannedChunks = g_diagCancelled ? 0 : totalChunks;
+    int readablePercent = 100;
+    if (scannedChunks > 0) {
+        readablePercent = (int)(((scannedChunks - failedChunks) * 100) / scannedChunks);
+    }
+
     // Summary
     LogToFile("\n============================================================\n");
     LogToFile("  DIAGNOSIS SUMMARY\n");
     LogToFile("============================================================\n");
     snprintf(logMsg, sizeof(logMsg), "  Total memory scanned: %llu GB\n", (unsigned long long)g_deviceConfig.ramSizeGB);
     LogToFile(logMsg);
+    snprintf(logMsg, sizeof(logMsg), "  Total chunks: %llu (2MB each)\n", (unsigned long long)totalChunks);
+    LogToFile(logMsg);
+    snprintf(logMsg, sizeof(logMsg), "  Failed chunks: %llu (%llu MB)\n",
+             (unsigned long long)failedChunks,
+             (unsigned long long)(failedChunks * 2));
+    LogToFile(logMsg);
     snprintf(logMsg, sizeof(logMsg), "  Failed regions: %llu\n", (unsigned long long)failedRegions);
     LogToFile(logMsg);
-    if (failedRegions == 0) {
-        LogToFile("  Result: ALL MEMORY READABLE\n");
-    } else {
-        LogToFile("  Result: SOME REGIONS FAILED\n");
-    }
+    snprintf(logMsg, sizeof(logMsg), "  Readable: %d%%\n", readablePercent);
+    LogToFile(logMsg);
     LogToFile("============================================================\n");
 
     EncryptAndSaveLog();
@@ -711,10 +723,9 @@ static void DiagnoseWorkerThread() {
 
     if (g_diagCancelled) {
         PostMessage(g_hWnd, WM_OPERATION_DONE, OP_DIAGNOSE_CANCELLED, 0);
-    } else if (failedRegions == 0) {
-        PostMessage(g_hWnd, WM_OPERATION_DONE, OP_DIAGNOSE_SUCCESS, 0);
     } else {
-        PostMessage(g_hWnd, WM_OPERATION_DONE, OP_DIAGNOSE_FAILED, (LPARAM)failedRegions);
+        // Pass readable percentage in lParam
+        PostMessage(g_hWnd, WM_OPERATION_DONE, OP_DIAGNOSE_SUCCESS, (LPARAM)readablePercent);
     }
 }
 
@@ -914,22 +925,14 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case OP_DIAGNOSE_SUCCESS:
             CloseDiagnosisDialog();
-            SetWindowTextW(g_hEditLog, L"诊断完成: 所有内存区域可读!\r\n");
-            MessageBoxW(hWnd, L"诊断完成!\n\n所有内存区域均可正常读取。", L"HDC - 副机", MB_OK | MB_ICONINFORMATION);
-            break;
-
-        case OP_DIAGNOSE_FAILED:
-            CloseDiagnosisDialog();
             {
-                uint64_t failedRegions = (uint64_t)lParam;
-                wchar_t msg[256];
-                swprintf(msg, 256, L"诊断完成，发现 %llu 个不可读区域。\r\n\r\n详情请查看日志。\r\n", (unsigned long long)failedRegions);
-                SetWindowTextW(g_hEditLog, msg);
-                MessageBoxW(hWnd,
-                    L"诊断完成，发现部分内存区域不可读。\n\n请查看日志了解详情。",
-                    L"HDC - 副机",
-                    MB_OK | MB_ICONWARNING);
-                OpenFileExplorerToLog();
+                int readablePercent = (int)lParam;
+                wchar_t logMsg[256];
+                wchar_t boxMsg[256];
+                swprintf(logMsg, 256, L"诊断完成: %d%% 内存可读\r\n", readablePercent);
+                swprintf(boxMsg, 256, L"诊断完成!\n\n%d%% 内存可读", readablePercent);
+                SetWindowTextW(g_hEditLog, logMsg);
+                MessageBoxW(hWnd, boxMsg, L"HDC - 副机", MB_OK | MB_ICONINFORMATION);
             }
             break;
 
