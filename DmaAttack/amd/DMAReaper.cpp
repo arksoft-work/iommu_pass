@@ -110,12 +110,27 @@ namespace {
 
 
     //-------------------------------------------------------------------------
-    // Page Table Entry bits
+    // Page Table Entry bits (per AMD IOMMU Specification)
+    //
+    // PTE format (bits [63:0]):
+    //   [62]    IW - IO Write permission
+    //   [61]    IR - IO Read permission
+    //   [51:12] Page Address (SPA of mapped page, or next-level table)
+    //   [8:5]   NextLevel - next translation level (or 7 for large page)
+    //   [0]     PR - Present/Valid
+    //
+    // For large pages, NextLevel=7 and page size is determined by
+    // physical address alignment (first zero bit starting at bit 12)
     //-------------------------------------------------------------------------
     constexpr uint64_t IOMMU_PR = (1ULL << 0);           // Present/Valid
     constexpr uint64_t IOMMU_IR = (1ULL << 61);          // IO Read permission
     constexpr uint64_t IOMMU_IW = (1ULL << 62);          // IO Write permission
-    constexpr uint64_t IOMMU_PS = (1ULL << 7);           // Page Size (2MB leaf page)
+
+    // NextLevel=7 indicates large page terminal entry
+    // Page size derived from physical address alignment:
+    //   - 2MB aligned (bits [20:12]=0) → 2MB page
+    //   - 1GB aligned (bits [29:12]=0) → 1GB page
+    constexpr uint64_t IOMMU_LARGE_PAGE = (7ULL << 5);   // NextLevel=7 for large pages (0xE0)
 
     // NextLevel field values (bits [8:5]) - for non-leaf PTE entries
     constexpr uint64_t NEXT_LEVEL_PDPT = (3ULL << 5);    // Points to PDPT (level 3)
@@ -640,7 +655,7 @@ uint64_t DMAReaper::BuildIdentityPageTables(uint64_t baseAddr) {
         for (int i = 0; i < 512; i++) {
             uint64_t physAddr = ((uint64_t)pdIndex * 512 + i) * PAGE_SIZE_2M;
             // PD entry: 2MB leaf page, Read+Write
-            pdEntries[i] = (physAddr & ADDR_MASK_2M) | IOMMU_PS | IOMMU_RW | IOMMU_PR;
+            pdEntries[i] = (physAddr & ADDR_MASK_2M) | IOMMU_LARGE_PAGE | IOMMU_RW | IOMMU_PR;
         }
 
         if (!WriteBytes(pdBaseAddr + (pdIndex * PAGE_SIZE_4K), 0x1000, pd)) {
@@ -696,7 +711,7 @@ uint64_t DMAReaper::BuildIdentityPageTables(uint64_t baseAddr) {
         return 0;
     }
     uint64_t* pd0Check = (uint64_t*)pd0Verify;
-    uint64_t expectedPd0 = IOMMU_PS | IOMMU_RW | IOMMU_PR;  // Physical 0x0
+    uint64_t expectedPd0 = IOMMU_LARGE_PAGE | IOMMU_RW | IOMMU_PR;  // Physical 0x0
     if (pd0Check[0] != expectedPd0) {
         LogVerbose("[-] PD[0][0] read-back mismatch!\n");
         LogVerbose("    Expected: 0x%016llX\n", expectedPd0);
@@ -769,7 +784,7 @@ bool DMAReaper::VerifyPageTables(uint64_t pageTableRoot, int numGbToMap) {
     }
 
     uint64_t* pd0Entries = (uint64_t*)pd0Data;
-    uint64_t expectedPd0 = IOMMU_PS | IOMMU_RW | IOMMU_PR;  // Maps physical 0x0
+    uint64_t expectedPd0 = IOMMU_LARGE_PAGE | IOMMU_RW | IOMMU_PR;  // Maps physical 0x0
 
     if (pd0Entries[0] != expectedPd0) {
         LogVerbose("[-] PD[0][0] mismatch: 0x%016llX (expected 0x%016llX)\n",
