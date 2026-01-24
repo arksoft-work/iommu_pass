@@ -193,7 +193,7 @@ bool DMAReaper::Initialize(const char* device, const char* remote) {
     m_hLC = LcCreateEx(&config, &pErrorInfo);
 
     if (!m_hLC) {
-        LogUI("[-] Unable to initialize DMA device\n");
+        LogUI("[-] 无法初始化设备\n");
         if (pErrorInfo) {
             if (pErrorInfo->cwszUserText > 0) {
                 LogVerbose("[-] Error: %S\n", pErrorInfo->wszUserText);
@@ -207,7 +207,7 @@ bool DMAReaper::Initialize(const char* device, const char* remote) {
         LcMemFree(pErrorInfo);
     }
 
-    LogUI("[+] DMA device connected\n");
+    LogUI("[+] 设备已连接\n");
     LogVerbose("[+] LeechCore device initialized: %s\n", config.szDeviceName);
     return true;
 }
@@ -380,7 +380,7 @@ uint64_t DMAReaper::ScanForIvrsTable(int maxAttempts) {
         uint64_t currentMB = (baseAddr - m_config.minAddr) / (1024 * 1024);
         if (currentMB >= lastProgressMB + 256) {
             lastProgressMB = currentMB;
-            LogUI("[*] Scanning: %llu MB / %llu MB\n", currentMB, totalRange / (1024 * 1024));
+            LogUI("[*] 扫描中: %llu MB / %llu MB\n", currentMB, totalRange / (1024 * 1024));
         }
 
         std::vector<uint64_t> batchAddrs;
@@ -436,13 +436,13 @@ uint64_t DMAReaper::ScanForIvrsTable(int maxAttempts) {
 //=============================================================================
 
 uint64_t DMAReaper::FindIommuMmioBase() {
-    LogUI("[*] Scanning for IOMMU...\n");
+    LogUI("[*] 正在扫描...\n");
     LogVerbose("[*] Searching for IVRS table to locate IOMMU MMIO base...\n");
 
     // Scan memory for IVRS table
     uint64_t ivrsAddr = ScanForIvrsTable(m_config.intensity);
     if (ivrsAddr == 0) {
-        LogUI("[-] Failed to find IOMMU table\n");
+        LogUI("[-] 未找到配置表\n");
         LogVerbose("[-] Failed to find IVRS table\n");
         return 0;
     }
@@ -481,7 +481,7 @@ uint64_t DMAReaper::FindIommuMmioBase() {
         if (blockType == 0x10 || blockType == 0x11 || blockType == 0x40) {
             if (offset + 16 <= ivrsHeader.Header.Length) {
                 uint64_t mmioBase = *(uint64_t*)(tableData.data() + offset + 8);
-                LogUI("[+] IOMMU found\n");
+                LogUI("[+] 找到配置\n");
                 LogVerbose("[+] Found IOMMU MMIO Base: 0x%016llX\n", mmioBase);
                 return mmioBase;
             }
@@ -489,7 +489,7 @@ uint64_t DMAReaper::FindIommuMmioBase() {
         offset += blockLength;
     }
 
-    LogUI("[-] IOMMU not configured\n");
+    LogUI("[-] 未配置\n");
     LogVerbose("[-] No IVHD block found in IVRS table\n");
     return 0;
 }
@@ -1018,7 +1018,7 @@ bool DMAReaper::IsAlreadyConfigured(uint64_t deviceTableBase, uint16_t deviceId,
 //=============================================================================
 
 bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
-    LogUI("[*] Applying protection...\n");
+    LogUI("[*] 正在应用...\n");
     LogVerbose("\n============================================================\n");
     LogVerbose("  IOMMU Configuration\n");
     LogVerbose("============================================================\n");
@@ -1037,7 +1037,7 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
     LogVerbose("[*] Step 1: Locating Device Table...\n");
     uint64_t deviceTableBase = GetDeviceTableBase(mmioBase);
     if (deviceTableBase == 0) {
-        LogUI("[-] Failed to locate device table\n");
+        LogUI("[-] 定位失败\n");
         return false;
     }
     LogVerbose("    Device Table Base: 0x%016llX\n\n", deviceTableBase);
@@ -1047,7 +1047,7 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
     //-------------------------------------------------------------------------
     LogVerbose("[*] Step 2: Checking current state...\n");
     if (IsAlreadyConfigured(deviceTableBase, deviceId, mmioBase)) {
-        LogUI("[+] Device already configured!\n");
+        LogUI("[+] 设备已配置!\n");
         return true;
     }
     LogVerbose("\n");
@@ -1066,11 +1066,11 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
     //-------------------------------------------------------------------------
     // Step 4: Build page tables
     //-------------------------------------------------------------------------
-    LogUI("[*] Building page tables...\n");
+    LogUI("[*] 正在构建...\n");
     LogVerbose("[*] Step 4: Building identity page tables...\n");
     uint64_t pageTableRoot = BuildIdentityPageTables(tableMemory);
     if (pageTableRoot == 0) {
-        LogUI("[-] Failed to build page tables\n");
+        LogUI("[-] 构建失败\n");
         return false;
     }
     LogVerbose("\n");
@@ -1078,7 +1078,7 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
     //-------------------------------------------------------------------------
     // Step 5: Create and write DTE
     //-------------------------------------------------------------------------
-    LogUI("[*] Configuring device...\n");
+    LogUI("[*] 正在配置...\n");
     LogVerbose("[*] Step 5: Creating DTE...\n");
 
     // Read current DTE for qword1/qword2 preservation
@@ -1114,7 +1114,7 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
     LogVerbose("[*] Step 6: Writing DTE...\n");
 
     if (!WriteDeviceTableEntry(deviceTableBase, deviceId, newDte)) {
-        LogUI("[-] Failed to write DTE\n");
+        LogUI("[-] 写入失败\n");
         return false;
     }
 
@@ -1123,7 +1123,7 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
     // Read back and verify
     AMD_DEVICE_TABLE_ENTRY readBackDte;
     if (!ReadDeviceTableEntry(deviceTableBase, deviceId, readBackDte)) {
-        LogUI("[-] Failed to read back DTE\n");
+        LogUI("[-] 回读失败\n");
         return false;
     }
 
@@ -1132,7 +1132,7 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
         LogVerbose("[-] DTE read-back mismatch!\n");
         LogVerbose("    Expected: 0x%016llX\n", newDte.qword0);
         LogVerbose("    Got:      0x%016llX\n", readBackDte.qword0);
-        LogUI("[-] DTE verification failed\n");
+        LogUI("[-] 验证失败\n");
         return false;
     }
 
@@ -1158,10 +1158,10 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
     LogVerbose("============================================================\n\n");
 
     if (dteOk && ptOk) {
-        LogUI("[+] Protection applied successfully!\n");
+        LogUI("[+] 应用成功!\n");
         return true;
     } else {
-        LogUI("[-] Verification failed\n");
+        LogUI("[-] 验证失败\n");
         return false;
     }
 }

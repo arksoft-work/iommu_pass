@@ -53,8 +53,8 @@
 #define OP_DIAGNOSE_FAILED  6
 #define OP_DIAGNOSE_CANCELLED 7
 
-static const wchar_t* APP_VERSION = L"1.0.5";
-static const wchar_t* APP_TITLE = L"HDC - 副机 v1.0.5";
+static const wchar_t* APP_VERSION = L"1.0.6";
+static const wchar_t* APP_TITLE = L"HDC - 副机 v1.0.6";
 static const wchar_t* CLASS_NAME = L"DMAReaperClass";
 
 //-----------------------------------------------------------------------------
@@ -491,7 +491,7 @@ static void DetectWorkerThread() {
         LogToFile(logMsg);
 
         wchar_t uiMsg[256];
-        swprintf(uiMsg, 256, L"检测成功!\r\nBus: %d, Device: %d, Function: %d\r\n",
+        swprintf(uiMsg, 256, L"检测成功!\r\n地址: %d:%d:%d\r\n",
                  g_detectResult.bus, g_detectResult.device, g_detectResult.function);
         LogToUI(uiMsg);
 
@@ -883,12 +883,12 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                         ss << L"内存: " << g_deviceConfig.ramSizeGB << L" GB\r\n";
 
                         if (g_deviceConfig.hasPciInfo()) {
-                            ss << L"PCI: Bus " << g_deviceConfig.bus
-                               << L", Device " << g_deviceConfig.device
-                               << L", Function " << g_deviceConfig.function << L"\r\n";
+                            ss << L"地址: " << g_deviceConfig.bus
+                               << L":" << g_deviceConfig.device
+                               << L":" << g_deviceConfig.function << L"\r\n";
                             ss << L"\r\n可以开始操作。\r\n";
                         } else {
-                            ss << L"PCI: 未检测\r\n";
+                            ss << L"地址: 未检测\r\n";
                             ss << L"\r\n请点击'检测可行性'按钮。\r\n";
                         }
                         SetWindowTextW(g_hEditLog, ss.str().c_str());
@@ -999,9 +999,9 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                 // Update UI
                 std::wostringstream ss;
                 ss << L"检测成功!\r\n";
-                ss << L"PCI: Bus " << g_deviceConfig.bus
-                   << L", Device " << g_deviceConfig.device
-                   << L", Function " << g_deviceConfig.function << L"\r\n";
+                ss << L"地址: " << g_deviceConfig.bus
+                   << L":" << g_deviceConfig.device
+                   << L":" << g_deviceConfig.function << L"\r\n";
                 ss << L"\r\n配置已保存。请重启主机回到Windows桌面后继续操作。\r\n";
                 SetWindowTextW(g_hEditLog, ss.str().c_str());
             }
@@ -1012,8 +1012,8 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (g_deviceConfig.hasBackupPciInfo()) {
                 int result = MessageBoxW(hWnd,
                     L"检测可行性失败。\n\n"
-                    L"是否使用备用PCI信息继续操作？\n\n"
-                    L"备用PCI: Bus %d, Device %d, Function %d",
+                    L"是否使用备用信息继续操作？\n\n"
+                    L"备用地址: %d:%d:%d",
                     L"HDC - 副机",
                     MB_YESNO | MB_ICONQUESTION);
 
@@ -1021,8 +1021,8 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                 wchar_t msg[256];
                 swprintf(msg, 256,
                     L"检测可行性失败。\n\n"
-                    L"是否使用备用PCI信息继续操作？\n\n"
-                    L"备用PCI: Bus %d, Device %d, Function %d",
+                    L"是否使用备用信息继续操作？\n\n"
+                    L"备用地址: %d:%d:%d",
                     g_deviceConfig.backupBus,
                     g_deviceConfig.backupDevice,
                     g_deviceConfig.backupFunction);
@@ -1035,10 +1035,10 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
 
                     // Update UI
                     std::wostringstream ss;
-                    ss << L"使用备用PCI信息:\r\n";
-                    ss << L"PCI: Bus " << g_deviceConfig.bus
-                       << L", Device " << g_deviceConfig.device
-                       << L", Function " << g_deviceConfig.function << L"\r\n";
+                    ss << L"使用备用信息:\r\n";
+                    ss << L"地址: " << g_deviceConfig.bus
+                       << L":" << g_deviceConfig.device
+                       << L":" << g_deviceConfig.function << L"\r\n";
                     ss << L"\r\n可以点击'开始操作'按钮继续。\r\n";
                     SetWindowTextW(g_hEditLog, ss.str().c_str());
 
