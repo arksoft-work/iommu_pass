@@ -635,7 +635,7 @@ static void CreateDiagnosisDialog(HINSTANCE hInstance) {
 
     g_hDiagDialog = CreateWindowEx(
         WS_EX_DLGMODALFRAME | WS_EX_TOPMOST,
-        L"DiagProgressClass", L"内存诊断",
+        L"DiagProgressClass", L"诊断",
         WS_POPUP | WS_CAPTION | WS_VISIBLE,
         x, y, dlgW, dlgH,
         g_hWnd, nullptr, hInstance, nullptr
@@ -1095,8 +1095,8 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                 int readablePercent = (int)lParam;
                 wchar_t logMsg[256];
                 wchar_t boxMsg[256];
-                swprintf(logMsg, 256, L"诊断完成: %d%% 内存可读\r\n", readablePercent);
-                swprintf(boxMsg, 256, L"诊断完成!\n\n%d%% 内存可读", readablePercent);
+                swprintf(logMsg, 256, L"诊断完成: %d%% 通道率\r\n", readablePercent);
+                swprintf(boxMsg, 256, L"诊断完成!\n\n%d%% 通道率", readablePercent);
                 SetWindowTextW(g_hEditLog, logMsg);
                 MessageBoxW(hWnd, boxMsg, L"HDC - 副机", MB_OK | MB_ICONINFORMATION);
             }
