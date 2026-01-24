@@ -53,8 +53,8 @@
 #define OP_DIAGNOSE_FAILED  6
 #define OP_DIAGNOSE_CANCELLED 7
 
-static const wchar_t* APP_VERSION = L"1.0.1";
-static const wchar_t* APP_TITLE = L"HDC - 副机 v1.0.1";
+static const wchar_t* APP_VERSION = L"1.0.4";
+static const wchar_t* APP_TITLE = L"HDC - 副机 v1.0.4";
 static const wchar_t* CLASS_NAME = L"DMAReaperClass";
 
 //-----------------------------------------------------------------------------
@@ -82,6 +82,9 @@ static HWND g_hDiagCancel = nullptr;
 static bool g_diagCancelled = false;
 static bool g_operationSucceeded = false;  // Track if 开始操作 succeeded
 
+// Auto-detect cancel flag
+static bool g_detectCancelled = false;
+
 // Auto-detect result (stored for saving to device.info)
 static DMAReaper::AutoDetectResult g_detectResult;
 
@@ -92,10 +95,15 @@ static DMAReaper::AutoDetectResult g_detectResult;
 enum class CpuType { Unknown, Intel, AMD };
 
 struct DeviceConfig {
-    // PCI device information (255 = invalid/not detected yet)
+    // Primary PCI device information (255 = invalid/not detected yet)
     int bus = 255;
     int device = 255;
     int function = 255;
+
+    // Backup PCI device information (user-selected from main_pc)
+    int backupBus = 255;
+    int backupDevice = 255;
+    int backupFunction = 255;
 
     // System information
     CpuType cpuType = CpuType::Unknown;
@@ -105,10 +113,24 @@ struct DeviceConfig {
     uint64_t ramSizeBytes = 0;
 
     bool valid = false;
+    bool usingBackup = false;  // Track if we're using backup PCI info
 
-    // Check if PCI info is valid (not 255)
+    // Check if primary PCI info is valid (not 255)
     bool hasPciInfo() const {
         return bus != 255 && device != 255 && function != 255;
+    }
+
+    // Check if backup PCI info is valid (not 255)
+    bool hasBackupPciInfo() const {
+        return backupBus != 255 && backupDevice != 255 && backupFunction != 255;
+    }
+
+    // Copy backup to primary
+    void useBackupPci() {
+        bus = backupBus;
+        device = backupDevice;
+        function = backupFunction;
+        usingBackup = true;
     }
 };
 
@@ -188,10 +210,15 @@ static DeviceConfig LoadDeviceConfig(const wchar_t* path) {
 
     const char* json = content.c_str();
 
-    // Parse PCI device information (may be 255 if not detected yet)
+    // Parse primary PCI device information (may be 255 if not detected yet)
     GetJsonInt(json, "bus", config.bus);
     GetJsonInt(json, "device", config.device);
     GetJsonInt(json, "function", config.function);
+
+    // Parse backup PCI device information (user-selected, may be 255 if not set)
+    GetJsonInt(json, "backupBus", config.backupBus);
+    GetJsonInt(json, "backupDevice", config.backupDevice);
+    GetJsonInt(json, "backupFunction", config.backupFunction);
 
     // Parse system information
     GetJsonString(json, "cpuType", config.cpuTypeStr, sizeof(config.cpuTypeStr));
@@ -226,7 +253,10 @@ static bool SaveDeviceConfig(const wchar_t* path, const DeviceConfig& config) {
     ss << "  \"ramSizeBytes\": " << config.ramSizeBytes << ",\n";
     ss << "  \"bus\": " << config.bus << ",\n";
     ss << "  \"device\": " << config.device << ",\n";
-    ss << "  \"function\": " << config.function << "\n";
+    ss << "  \"function\": " << config.function << ",\n";
+    ss << "  \"backupBus\": " << config.backupBus << ",\n";
+    ss << "  \"backupDevice\": " << config.backupDevice << ",\n";
+    ss << "  \"backupFunction\": " << config.backupFunction << "\n";
     ss << "}\n";
 
     std::string json = ss.str();
@@ -286,6 +316,31 @@ static void LogToUI(const wchar_t* message) {
 
 static void OnLogMessage(LogLevel level, const char* message, void* userData) {
     LogToFile(message);
+
+    // Also update Windows UI for UI-level messages
+    if (level == LogLevel::UI) {
+        // Convert char* to wchar_t* for Windows UI
+        int len = MultiByteToWideChar(CP_UTF8, 0, message, -1, nullptr, 0);
+        if (len > 0) {
+            wchar_t* wstr = (wchar_t*)malloc(len * sizeof(wchar_t));
+            if (wstr) {
+                MultiByteToWideChar(CP_UTF8, 0, message, -1, wstr, len);
+                // Replace \n with \r\n for Windows edit control
+                std::wstring ws(wstr);
+                size_t pos = 0;
+                while ((pos = ws.find(L'\n', pos)) != std::wstring::npos) {
+                    if (pos == 0 || ws[pos - 1] != L'\r') {
+                        ws.insert(pos, L"\r");
+                        pos += 2;
+                    } else {
+                        pos++;
+                    }
+                }
+                free(wstr);
+                PostMessage(g_hWnd, WM_LOG_MESSAGE, 0, (LPARAM)_wcsdup(ws.c_str()));
+            }
+        }
+    }
 }
 
 static void EncryptAndSaveLog() {
@@ -953,16 +1008,77 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             break;
 
         case OP_DETECT_FAILED:
-            MessageBoxW(hWnd,
-                L"检测可行性失败\n\n请将日志发送给管理员。",
-                L"HDC - 副机",
-                MB_OK | MB_ICONERROR);
-            OpenFileExplorerToLog();
+            // Check if backup PCI info is available
+            if (g_deviceConfig.hasBackupPciInfo()) {
+                int result = MessageBoxW(hWnd,
+                    L"检测可行性失败。\n\n"
+                    L"是否使用备用PCI信息继续操作？\n\n"
+                    L"备用PCI: Bus %d, Device %d, Function %d",
+                    L"HDC - 副机",
+                    MB_YESNO | MB_ICONQUESTION);
+
+                // Show proper message with backup info
+                wchar_t msg[256];
+                swprintf(msg, 256,
+                    L"检测可行性失败。\n\n"
+                    L"是否使用备用PCI信息继续操作？\n\n"
+                    L"备用PCI: Bus %d, Device %d, Function %d",
+                    g_deviceConfig.backupBus,
+                    g_deviceConfig.backupDevice,
+                    g_deviceConfig.backupFunction);
+
+                result = MessageBoxW(hWnd, msg, L"HDC - 副机", MB_YESNO | MB_ICONQUESTION);
+
+                if (result == IDYES) {
+                    // Use backup PCI info
+                    g_deviceConfig.useBackupPci();
+
+                    // Update UI
+                    std::wostringstream ss;
+                    ss << L"使用备用PCI信息:\r\n";
+                    ss << L"PCI: Bus " << g_deviceConfig.bus
+                       << L", Device " << g_deviceConfig.device
+                       << L", Function " << g_deviceConfig.function << L"\r\n";
+                    ss << L"\r\n可以点击'开始操作'按钮继续。\r\n";
+                    SetWindowTextW(g_hEditLog, ss.str().c_str());
+
+                    // Enable the start button
+                    UpdateButtonStates();
+                } else {
+                    MessageBoxW(hWnd,
+                        L"请将日志发送给管理员。",
+                        L"HDC - 副机",
+                        MB_OK | MB_ICONINFORMATION);
+                    OpenFileExplorerToLog();
+                }
+            } else {
+                MessageBoxW(hWnd,
+                    L"检测可行性失败\n\n没有备用PCI信息。请将日志发送给管理员。",
+                    L"HDC - 副机",
+                    MB_OK | MB_ICONERROR);
+                OpenFileExplorerToLog();
+            }
             break;
 
         case OP_START_SUCCESS:
             g_operationSucceeded = true;
-            MessageBoxW(hWnd, L"操作成功!", L"HDC - 副机", MB_OK | MB_ICONINFORMATION);
+
+            // If we used backup PCI info, save it to device.info as primary
+            if (g_deviceConfig.usingBackup) {
+                if (SaveDeviceConfig(g_deviceFilePath.c_str(), g_deviceConfig)) {
+                    MessageBoxW(hWnd,
+                        L"操作成功!\n\n备用PCI信息已保存为主要配置。",
+                        L"HDC - 副机",
+                        MB_OK | MB_ICONINFORMATION);
+                } else {
+                    MessageBoxW(hWnd,
+                        L"操作成功!\n\n(警告: 无法保存配置文件)",
+                        L"HDC - 副机",
+                        MB_OK | MB_ICONWARNING);
+                }
+            } else {
+                MessageBoxW(hWnd, L"操作成功!", L"HDC - 副机", MB_OK | MB_ICONINFORMATION);
+            }
             break;
 
         case OP_START_FAILED:

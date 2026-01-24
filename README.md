@@ -628,6 +628,9 @@ Application executes
 
 | Version | Date | Changes |
 |---------|------|---------|
+| **1.0.4** | 2026-01-24 | Added backup PCI support: main_pc dropdown for device selection, amd fallback with prompt |
+| **1.0.3** | 2026-01-24 | Added INVALIDATE_DEVTAB_ENTRY command for reliable DTE cache invalidation |
+| **1.0.2** | 2026-01-24 | Fixed DTE invalidation to properly block DMA (Mode=4, root=0) |
 | **1.0.1** | 2026-01-24 | Expanded PCI device scan range (Bus 1-255) for 检测可行性 |
 | **1.0.0** | 2026-01-23 | Initial release with full feature set |
 

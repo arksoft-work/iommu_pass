@@ -92,6 +92,17 @@ namespace AMD_IOMMU_MMIO {
     constexpr uint32_t EVENT_LOG_BASE_LOW  = 0x10;
     constexpr uint32_t EVENT_LOG_BASE_HIGH = 0x14;
     constexpr uint32_t CONTROL             = 0x18;
+    constexpr uint32_t CMD_BUF_HEAD        = 0x2000;  // Command buffer head pointer
+    constexpr uint32_t CMD_BUF_TAIL        = 0x2008;  // Command buffer tail pointer
+}
+
+// AMD IOMMU Command Types
+namespace AMD_IOMMU_CMD {
+    constexpr uint8_t COMPLETION_WAIT        = 0x01;
+    constexpr uint8_t INVALIDATE_DEVTAB_ENTRY = 0x02;
+    constexpr uint8_t INVALIDATE_IOMMU_PAGES = 0x03;
+    constexpr uint8_t INVALIDATE_IOTLB_PAGES = 0x04;
+    constexpr uint8_t INVALIDATE_INT_TABLE   = 0x05;
 }
 
 //=============================================================================
@@ -220,6 +231,7 @@ private:
     bool ReadDeviceTableEntry(uint64_t deviceTableBase, uint16_t deviceId, AMD_DEVICE_TABLE_ENTRY& dte);
     bool WriteDeviceTableEntry(uint64_t deviceTableBase, uint16_t deviceId, const AMD_DEVICE_TABLE_ENTRY& dte);
     uint64_t GetDeviceTableSize(uint64_t mmioBase);
+    bool InvalidateDeviceTableEntry(uint64_t mmioBase, uint16_t deviceId);
 
     //-------------------------------------------------------------------------
     // Page Table Construction

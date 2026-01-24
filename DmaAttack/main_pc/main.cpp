@@ -4,15 +4,21 @@
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <setupapi.h>
+#include <devguid.h>
+#include <cfgmgr32.h>
 
 #include <cstdint>
 #include <iomanip>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include "resource.h"
 #include "FileEncryption.h"
 #include <intrin.h>
+
+#pragma comment(lib, "setupapi.lib")
 
 namespace {
 
@@ -20,16 +26,19 @@ namespace {
 // Version
 //-----------------------------------------------------------------------------
 
-static const wchar_t* APP_VERSION = L"1.0.1";
-static const wchar_t* APP_TITLE = L"HDC - 主机 v1.0.1";
+static const wchar_t* APP_VERSION = L"1.0.4";
+static const wchar_t* APP_TITLE = L"HDC - 主机 v1.0.4";
 
 //-----------------------------------------------------------------------------
 // Control IDs
 //-----------------------------------------------------------------------------
 
-#define IDC_NOTE       101
-#define IDC_GENERATE   102
-#define IDC_OUTPUT     103
+#define IDC_NOTE           101
+#define IDC_GENERATE       102
+#define IDC_OUTPUT         103
+#define IDC_PCI_DROPDOWN   104
+#define IDC_BACKUP_CHECK   105
+#define IDC_PCI_LABEL      106
 
 //-----------------------------------------------------------------------------
 // CPU and System Information Detection
@@ -105,6 +114,85 @@ SystemInfo GetSystemInfo() {
 
 // Global system info (cached)
 static SystemInfo g_systemInfo;
+
+//-----------------------------------------------------------------------------
+// PCI Device Enumeration
+//-----------------------------------------------------------------------------
+
+struct PciDeviceInfo {
+    std::wstring description;
+    std::wstring locationInfo;
+    uint8_t bus = 255;
+    uint8_t device = 255;
+    uint8_t function = 255;
+    bool valid = false;
+};
+
+// Parse location info string like "PCI bus 3, device 0, function 0"
+bool ParsePciLocation(const std::wstring& locationInfo, uint8_t& bus, uint8_t& device, uint8_t& function) {
+    // Try to parse "PCI bus X, device Y, function Z" format
+    int b = 0, d = 0, f = 0;
+    if (swscanf_s(locationInfo.c_str(), L"PCI bus %d, device %d, function %d", &b, &d, &f) == 3) {
+        if (b >= 0 && b <= 255 && d >= 0 && d <= 31 && f >= 0 && f <= 7) {
+            bus = static_cast<uint8_t>(b);
+            device = static_cast<uint8_t>(d);
+            function = static_cast<uint8_t>(f);
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<PciDeviceInfo> EnumeratePciDevices() {
+    std::vector<PciDeviceInfo> devices;
+
+    // Get all PCI devices
+    HDEVINFO hDevInfo = SetupDiGetClassDevsW(
+        nullptr,           // All classes
+        L"PCI",           // Enumerator - only PCI devices
+        nullptr,
+        DIGCF_PRESENT | DIGCF_ALLCLASSES);
+
+    if (hDevInfo == INVALID_HANDLE_VALUE) {
+        return devices;
+    }
+
+    SP_DEVINFO_DATA devInfoData;
+    devInfoData.cbSize = sizeof(SP_DEVINFO_DATA);
+
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(hDevInfo, i, &devInfoData); i++) {
+        PciDeviceInfo pci;
+
+        // Get device description
+        wchar_t buffer[512] = {};
+        if (SetupDiGetDeviceRegistryPropertyW(
+                hDevInfo, &devInfoData, SPDRP_DEVICEDESC,
+                nullptr, (PBYTE)buffer, sizeof(buffer) - 2, nullptr)) {
+            pci.description = buffer;
+        }
+
+        // Get location info (contains bus, device, function)
+        if (SetupDiGetDeviceRegistryPropertyW(
+                hDevInfo, &devInfoData, SPDRP_LOCATION_INFORMATION,
+                nullptr, (PBYTE)buffer, sizeof(buffer) - 2, nullptr)) {
+            pci.locationInfo = buffer;
+            pci.valid = ParsePciLocation(pci.locationInfo, pci.bus, pci.device, pci.function);
+        }
+
+        // Only add devices with valid PCI location info
+        if (pci.valid && !pci.description.empty()) {
+            devices.push_back(pci);
+        }
+    }
+
+    SetupDiDestroyDeviceInfoList(hDevInfo);
+
+    return devices;
+}
+
+// Global PCI device list (cached)
+static std::vector<PciDeviceInfo> g_pciDevices;
+static int g_selectedBackupIndex = -1;  // -1 = none selected
 
 //-----------------------------------------------------------------------------
 // Utility Functions
@@ -209,10 +297,10 @@ std::optional<std::wstring> WriteUtf8File(const std::wstring& fullPath, const st
 }
 
 //-----------------------------------------------------------------------------
-// JSON Generation - System info only, PCI set to invalid (0xFF)
+// JSON Generation - System info with optional backup PCI
 //-----------------------------------------------------------------------------
 
-std::wstring BuildJson(const SystemInfo& sysInfo) {
+std::wstring BuildJson(const SystemInfo& sysInfo, const PciDeviceInfo* backupPci = nullptr) {
     SYSTEMTIME st{};
     GetSystemTime(&st);
     wchar_t iso[32] = {};
@@ -244,11 +332,23 @@ std::wstring BuildJson(const SystemInfo& sysInfo) {
     ss << L"  \"ramSizeGB\": " << sysInfo.totalPhysicalMemoryGB << L",\n";
     ss << L"  \"ramSizeBytes\": " << sysInfo.totalPhysicalMemoryBytes << L",\n";
 
-    // PCI device information - set to invalid (0xFF = 255)
+    // Primary PCI device information - set to invalid (0xFF = 255)
     // These will be filled in by the DMA PC software after auto-detection
     ss << L"  \"bus\": 255,\n";
     ss << L"  \"device\": 255,\n";
-    ss << L"  \"function\": 255\n";
+    ss << L"  \"function\": 255,\n";
+
+    // Backup PCI device information
+    if (backupPci && backupPci->valid) {
+        ss << L"  \"backupBus\": " << (int)backupPci->bus << L",\n";
+        ss << L"  \"backupDevice\": " << (int)backupPci->device << L",\n";
+        ss << L"  \"backupFunction\": " << (int)backupPci->function << L"\n";
+    } else {
+        ss << L"  \"backupBus\": 255,\n";
+        ss << L"  \"backupDevice\": 255,\n";
+        ss << L"  \"backupFunction\": 255\n";
+    }
+
     ss << L"}\n";
     return ss.str();
 }
@@ -283,6 +383,9 @@ std::optional<std::wstring> SaveJsonNearExe(const std::wstring& json) {
 
 struct UiState {
     HWND output = nullptr;
+    HWND pciDropdown = nullptr;
+    HWND backupCheck = nullptr;
+    HWND pciLabel = nullptr;
 };
 
 //-----------------------------------------------------------------------------
@@ -331,13 +434,66 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 nullptr);
             SendMessageW(btn, WM_SETFONT, (WPARAM)font, TRUE);
 
+            // Backup PCI checkbox
+            state->backupCheck = CreateWindowExW(
+                0,
+                L"BUTTON",
+                L"设置备用PCI地址",
+                WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                230, 56, 150, 24,
+                hwnd,
+                (HMENU)IDC_BACKUP_CHECK,
+                create->hInstance,
+                nullptr);
+            SendMessageW(state->backupCheck, WM_SETFONT, (WPARAM)font, TRUE);
+
+            // PCI label
+            state->pciLabel = CreateWindowExW(
+                0,
+                L"STATIC",
+                L"选择备用设备:",
+                WS_CHILD | SS_LEFT,  // Initially hidden
+                390, 58, 90, 20,
+                hwnd,
+                (HMENU)IDC_PCI_LABEL,
+                create->hInstance,
+                nullptr);
+            SendMessageW(state->pciLabel, WM_SETFONT, (WPARAM)font, TRUE);
+
+            // PCI device dropdown (combobox)
+            state->pciDropdown = CreateWindowExW(
+                0,
+                WC_COMBOBOXW,
+                L"",
+                WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL,  // Initially hidden
+                16, 98, 548, 300,
+                hwnd,
+                (HMENU)IDC_PCI_DROPDOWN,
+                create->hInstance,
+                nullptr);
+            SendMessageW(state->pciDropdown, WM_SETFONT, (WPARAM)font, TRUE);
+
+            // Enumerate and populate PCI devices
+            g_pciDevices = EnumeratePciDevices();
+            for (size_t idx = 0; idx < g_pciDevices.size(); idx++) {
+                const auto& pci = g_pciDevices[idx];
+                wchar_t item[600] = {};
+                swprintf_s(item, L"[%d:%d:%d] %s",
+                    (int)pci.bus, (int)pci.device, (int)pci.function,
+                    pci.description.c_str());
+                SendMessageW(state->pciDropdown, CB_ADDSTRING, 0, (LPARAM)item);
+            }
+            if (!g_pciDevices.empty()) {
+                SendMessageW(state->pciDropdown, CB_SETCURSEL, 0, 0);
+            }
+
             // Output text box
             state->output = CreateWindowExW(
                 WS_EX_CLIENTEDGE,
                 WC_EDITW,
                 L"",
                 WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL,
-                16, 108, 548, 220,
+                16, 140, 548, 188,
                 hwnd,
                 (HMENU)IDC_OUTPUT,
                 create->hInstance,
@@ -366,10 +522,43 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         case WM_COMMAND: {
+            if (LOWORD(wParam) == IDC_BACKUP_CHECK && HIWORD(wParam) == BN_CLICKED) {
+                if (!state) return 0;
+
+                BOOL checked = (SendMessageW(state->backupCheck, BM_GETCHECK, 0, 0) == BST_CHECKED);
+
+                // Show or hide the dropdown and label
+                ShowWindow(state->pciLabel, checked ? SW_SHOW : SW_HIDE);
+                ShowWindow(state->pciDropdown, checked ? SW_SHOW : SW_HIDE);
+
+                // Adjust output textbox position
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                int margin = 16;
+                int outputTop = checked ? 140 : 108;
+                int outputHeight = (rc.bottom - rc.top) - outputTop - margin;
+                if (outputHeight < 100) outputHeight = 100;
+                MoveWindow(state->output, margin, outputTop, (rc.right - rc.left) - margin * 2, outputHeight, TRUE);
+
+                return 0;
+            }
+
             if (LOWORD(wParam) == IDC_GENERATE && HIWORD(wParam) == BN_CLICKED) {
                 if (!state) return 0;
 
-                auto json = BuildJson(g_systemInfo);
+                // Check if backup PCI is enabled
+                BOOL useBackup = (SendMessageW(state->backupCheck, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                PciDeviceInfo* backupPci = nullptr;
+
+                if (useBackup && !g_pciDevices.empty()) {
+                    LRESULT sel = SendMessageW(state->pciDropdown, CB_GETCURSEL, 0, 0);
+                    if (sel != CB_ERR && sel >= 0 && sel < (LRESULT)g_pciDevices.size()) {
+                        g_selectedBackupIndex = (int)sel;
+                        backupPci = &g_pciDevices[g_selectedBackupIndex];
+                    }
+                }
+
+                auto json = BuildJson(g_systemInfo, backupPci);
                 auto saved = SaveJsonNearExe(json);
 
                 if (saved.has_value()) {
@@ -380,6 +569,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     message += L"CPU: " + g_systemInfo.cpuVendorString + L"\r\n";
                     message += L"内存: " + std::to_wstring(g_systemInfo.totalPhysicalMemoryGB) + L" GB\r\n";
                     message += L"PCI总线: 待检测 (将由副机自动检测)\r\n";
+
+                    if (backupPci && backupPci->valid) {
+                        wchar_t backupStr[128] = {};
+                        swprintf_s(backupStr, L"备用PCI: [%d:%d:%d] %s\r\n",
+                            (int)backupPci->bus, (int)backupPci->device, (int)backupPci->function,
+                            backupPci->description.c_str());
+                        message += backupStr;
+                    }
+
                     SetWindowTextW(state->output, message.c_str());
 
                     // Show message box
@@ -418,8 +616,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             MoveWindow(GetDlgItem(hwnd, IDC_NOTE), margin, 16, width - margin * 2, 24, TRUE);
             MoveWindow(GetDlgItem(hwnd, IDC_GENERATE), margin, 52, 200, 40, TRUE);
+            MoveWindow(state->backupCheck, 230, 56, 150, 24, TRUE);
+            MoveWindow(state->pciLabel, 390, 58, 90, 20, TRUE);
+            MoveWindow(state->pciDropdown, margin, 98, width - margin * 2, 300, TRUE);
 
-            int outputTop = 108;
+            // Adjust output position based on checkbox state
+            BOOL checked = (SendMessageW(state->backupCheck, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            int outputTop = checked ? 140 : 108;
             int outputHeight = height - outputTop - margin;
             if (outputHeight < 100) outputHeight = 100;
             MoveWindow(state->output, margin, outputTop, width - margin * 2, outputHeight, TRUE);
@@ -462,7 +665,7 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         className,
         APP_TITLE,
         WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, 600, 400,
+        CW_USEDEFAULT, CW_USEDEFAULT, 620, 450,
         nullptr,
         nullptr,
         hInstance,
