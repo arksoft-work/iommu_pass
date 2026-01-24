@@ -624,11 +624,11 @@ Application executes
 
 ## Changelog
 
-### HDC Tools Version History (amd, main_pc)
+### HDC Tools Version History (amd, main_pc, log_viewer)
 
 | Version | Date | Changes |
 |---------|------|---------|
-| **1.0.5** | 2026-01-24 | Fixed PCIe enumeration for non-English locales (Chinese, generic fallback) |
+| **1.0.5** | 2026-01-24 | Fixed PCIe enumeration for non-English locales; log_viewer: added device.info support |
 | **1.0.4** | 2026-01-24 | Added backup PCI support: main_pc dropdown for device selection, amd fallback with prompt |
 | **1.0.3** | 2026-01-24 | Added INVALIDATE_DEVTAB_ENTRY command for reliable DTE cache invalidation |
 | **1.0.2** | 2026-01-24 | Fixed DTE invalidation to properly block DMA (Mode=4, root=0) |
