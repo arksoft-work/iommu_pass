@@ -624,7 +624,23 @@ Application executes
 
 ## Changelog
 
-### Version History
+### HDC Tools Version History (amd, main_pc)
+
+| Version | Date | Changes |
+|---------|------|---------|
+| **1.0.1** | 2026-01-24 | Expanded PCI device scan range (Bus 1-255) for 检测可行性 |
+| **1.0.0** | 2026-01-23 | Initial release with full feature set |
+
+#### 1.0.0 Features
+- AMD IOMMU bypass with identity-mapped page tables
+- Auto-detect DMA device (检测可行性)
+- Apply protection bypass (开始操作)
+- Memory diagnosis with progress bar (诊断)
+- Encrypted logs with timestamps (hdc.log)
+- Encrypted device config (device.info)
+- Win32 GUI with Chinese localization
+
+### Other Components Version History
 - **v2.1.0**: Network bypass critical fixes
 - **v2.0**: Enhanced proxy relay server
 - **v1.0**: Initial release (DMA, Kernel, Network tools)
