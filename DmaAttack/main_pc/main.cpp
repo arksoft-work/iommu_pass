@@ -26,8 +26,8 @@ namespace {
 // Version
 //-----------------------------------------------------------------------------
 
-static const wchar_t* APP_VERSION = L"1.0.4";
-static const wchar_t* APP_TITLE = L"HDC - 主机 v1.0.4";
+static const wchar_t* APP_VERSION = L"1.0.5";
+static const wchar_t* APP_TITLE = L"HDC - 主机 v1.0.5";
 
 //-----------------------------------------------------------------------------
 // Control IDs
@@ -128,17 +128,55 @@ struct PciDeviceInfo {
     bool valid = false;
 };
 
-// Parse location info string like "PCI bus 3, device 0, function 0"
+// Parse location info string - handles multiple locale formats
+// English: "PCI bus 3, device 0, function 0"
+// Chinese: "PCI 总线 3, 设备 0, 功能 0"
+// Generic: extract 3 numbers from the string
 bool ParsePciLocation(const std::wstring& locationInfo, uint8_t& bus, uint8_t& device, uint8_t& function) {
-    // Try to parse "PCI bus X, device Y, function Z" format
     int b = 0, d = 0, f = 0;
+
+    // Try English format first
     if (swscanf_s(locationInfo.c_str(), L"PCI bus %d, device %d, function %d", &b, &d, &f) == 3) {
-        if (b >= 0 && b <= 255 && d >= 0 && d <= 31 && f >= 0 && f <= 7) {
-            bus = static_cast<uint8_t>(b);
-            device = static_cast<uint8_t>(d);
-            function = static_cast<uint8_t>(f);
-            return true;
+        goto validate;
+    }
+
+    // Try Chinese format
+    if (swscanf_s(locationInfo.c_str(), L"PCI 总线 %d, 设备 %d, 功能 %d", &b, &d, &f) == 3) {
+        goto validate;
+    }
+
+    // Generic fallback: extract first 3 numbers from string
+    {
+        std::vector<int> numbers;
+        const wchar_t* p = locationInfo.c_str();
+        while (*p && numbers.size() < 3) {
+            if (iswdigit(*p)) {
+                int val = 0;
+                while (iswdigit(*p)) {
+                    val = val * 10 + (*p - L'0');
+                    p++;
+                }
+                numbers.push_back(val);
+            } else {
+                p++;
+            }
         }
+        if (numbers.size() == 3) {
+            b = numbers[0];
+            d = numbers[1];
+            f = numbers[2];
+            goto validate;
+        }
+    }
+
+    return false;
+
+validate:
+    if (b >= 0 && b <= 255 && d >= 0 && d <= 31 && f >= 0 && f <= 7) {
+        bus = static_cast<uint8_t>(b);
+        device = static_cast<uint8_t>(d);
+        function = static_cast<uint8_t>(f);
+        return true;
     }
     return false;
 }
@@ -504,18 +542,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             std::wostringstream ss;
             ss << L"[系统信息]\r\n";
             ss << L"CPU: " << g_systemInfo.cpuVendorString << L" - " << g_systemInfo.cpuBrandString << L"\r\n";
-            ss << L"内存: " << g_systemInfo.totalPhysicalMemoryGB << L" GB\r\n\r\n";
+            ss << L"内存: " << g_systemInfo.totalPhysicalMemoryGB << L" GB\r\n";
+            ss << L"PCI设备: " << g_pciDevices.size() << L" 个\r\n\r\n";
 
             if (g_systemInfo.cpuVendor == CpuVendor::AMD) {
                 ss << L"✓ 检测到 AMD CPU，支持 AMD-Vi (IOMMU)\r\n\r\n";
-                ss << L"请点击'生成'按钮创建配置文件。\r\n";
             } else if (g_systemInfo.cpuVendor == CpuVendor::Intel) {
                 ss << L"✓ 检测到 Intel CPU，支持 VT-d\r\n\r\n";
-                ss << L"请点击'生成'按钮创建配置文件。\r\n";
             } else {
                 ss << L"⚠ 无法识别CPU类型\r\n\r\n";
-                ss << L"请确认系统配置。\r\n";
             }
+
+            if (g_pciDevices.empty()) {
+                ss << L"⚠ 未找到PCI设备，备用PCI功能不可用\r\n\r\n";
+            }
+
+            ss << L"请点击'生成'按钮创建配置文件。\r\n";
 
             SetWindowTextW(state->output, ss.str().c_str());
 
