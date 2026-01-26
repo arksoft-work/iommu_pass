@@ -8,6 +8,7 @@
 #include <devguid.h>
 #include <cfgmgr32.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <iomanip>
 #include <sstream>
@@ -26,8 +27,8 @@ namespace {
 // Version
 //-----------------------------------------------------------------------------
 
-static const wchar_t* APP_VERSION = L"1.0.5";
-static const wchar_t* APP_TITLE = L"HDC - 主机 v1.0.5";
+static const wchar_t* APP_VERSION = L"1.0.6";
+static const wchar_t* APP_TITLE = L"HDC - 主机 v1.0.6";
 
 //-----------------------------------------------------------------------------
 // Control IDs
@@ -46,13 +47,156 @@ static const wchar_t* APP_TITLE = L"HDC - 主机 v1.0.5";
 
 enum class CpuVendor { Unknown, Intel, AMD };
 
+struct PhysMemRange {
+    uint64_t start;
+    uint64_t end;  // exclusive
+};
+
 struct SystemInfo {
     CpuVendor cpuVendor = CpuVendor::Unknown;
     std::wstring cpuVendorString;
     std::wstring cpuBrandString;
     uint64_t totalPhysicalMemoryGB = 0;
     uint64_t totalPhysicalMemoryBytes = 0;
+    std::vector<PhysMemRange> memoryRanges;
 };
+
+//-----------------------------------------------------------------------------
+// Physical Memory Map from Registry
+//
+// Reads HKLM\HARDWARE\RESOURCEMAP\System Resources\Physical Memory\.Translated
+// This contains a CM_RESOURCE_LIST listing all physical RAM ranges.
+// Gaps between ranges are MMIO/reserved regions that should NOT be read via DMA.
+//-----------------------------------------------------------------------------
+
+std::vector<PhysMemRange> GetPhysicalMemoryMap() {
+    std::vector<PhysMemRange> ranges;
+
+    HKEY hKey = nullptr;
+    LSTATUS status = RegOpenKeyExW(
+        HKEY_LOCAL_MACHINE,
+        L"HARDWARE\\RESOURCEMAP\\System Resources\\Physical Memory",
+        0, KEY_READ, &hKey);
+
+    if (status != ERROR_SUCCESS) {
+        return ranges;
+    }
+
+    // Query the size of the .Translated value
+    DWORD dataSize = 0;
+    DWORD valueType = 0;
+    status = RegQueryValueExW(hKey, L".Translated", nullptr, &valueType, nullptr, &dataSize);
+    if (status != ERROR_SUCCESS || dataSize == 0) {
+        RegCloseKey(hKey);
+        return ranges;
+    }
+
+    // Read the binary data
+    std::vector<uint8_t> data(dataSize);
+    status = RegQueryValueExW(hKey, L".Translated", nullptr, &valueType, data.data(), &dataSize);
+    RegCloseKey(hKey);
+
+    if (status != ERROR_SUCCESS) {
+        return ranges;
+    }
+
+    // Parse CM_RESOURCE_LIST structure
+    // Layout:
+    //   ULONG Count                              (4 bytes)
+    //   CM_FULL_RESOURCE_DESCRIPTOR[Count]:
+    //     ULONG InterfaceType                     (4 bytes)
+    //     ULONG BusNumber                         (4 bytes)
+    //     CM_PARTIAL_RESOURCE_LIST:
+    //       USHORT Version                        (2 bytes)
+    //       USHORT Revision                       (2 bytes)
+    //       ULONG  Count                          (4 bytes)
+    //       CM_PARTIAL_RESOURCE_DESCRIPTOR[Count]:
+    //         UCHAR  Type                         (1 byte)
+    //         UCHAR  ShareDisposition             (1 byte)
+    //         USHORT Flags                        (2 bytes)
+    //         union (Memory: int64 Start + uint32 Length)
+
+    // Large memory flags (for CmResourceTypeMemoryLarge = 7)
+    constexpr uint16_t MEMORY_LARGE_40 = 0x0200;
+    constexpr uint16_t MEMORY_LARGE_48 = 0x0400;
+    constexpr uint16_t MEMORY_LARGE_64 = 0x0600;
+
+    // Each CM_PARTIAL_RESOURCE_DESCRIPTOR size depends on architecture
+    // On x64: the union largest member is Interrupt {ULONG, ULONG, KAFFINITY(8)} = 16 bytes
+    // Header is 4 bytes, total = 20 bytes on x64, 16 bytes on x86
+#ifdef _WIN64
+    constexpr size_t DESCRIPTOR_SIZE = 20;
+#else
+    constexpr size_t DESCRIPTOR_SIZE = 16;
+#endif
+
+    const uint8_t* p = data.data();
+    const uint8_t* end = p + dataSize;
+
+    if (p + 4 > end) return ranges;
+    uint32_t fullCount = *(const uint32_t*)p;
+    p += 4;
+
+    for (uint32_t i = 0; i < fullCount && p < end; i++) {
+        // CM_FULL_RESOURCE_DESCRIPTOR header: InterfaceType(4) + BusNumber(4)
+        if (p + 8 > end) break;
+        p += 4;  // InterfaceType
+        p += 4;  // BusNumber
+
+        // CM_PARTIAL_RESOURCE_LIST header: Version(2) + Revision(2) + Count(4)
+        if (p + 8 > end) break;
+        p += 2;  // Version
+        p += 2;  // Revision
+        uint32_t partialCount = *(const uint32_t*)p;
+        p += 4;
+
+        for (uint32_t j = 0; j < partialCount && p < end; j++) {
+            if (p + DESCRIPTOR_SIZE > end) break;
+
+            uint8_t resType = p[0];
+            uint16_t flags = *(const uint16_t*)(p + 2);
+
+            // Memory union starts at offset 4: int64 Start(8) + uint32 Length(4)
+            int64_t start = *(const int64_t*)(p + 4);
+            uint32_t length = *(const uint32_t*)(p + 12);
+
+            if (resType == 3) {
+                // CmResourceTypeMemory - Length is direct (max ~4GB per range)
+                PhysMemRange range;
+                range.start = (uint64_t)start;
+                range.end = (uint64_t)start + (uint64_t)length;
+                ranges.push_back(range);
+            } else if (resType == 7) {
+                // CmResourceTypeMemoryLarge - Length is shifted based on flags
+                uint64_t actualLength = 0;
+                uint16_t largeBits = flags & 0x0600;
+                if (largeBits == MEMORY_LARGE_64) {
+                    actualLength = (uint64_t)length << 32;
+                } else if (largeBits == MEMORY_LARGE_48) {
+                    actualLength = (uint64_t)length << 16;
+                } else if (largeBits == MEMORY_LARGE_40) {
+                    actualLength = (uint64_t)length << 8;
+                } else {
+                    actualLength = (uint64_t)length;
+                }
+                PhysMemRange range;
+                range.start = (uint64_t)start;
+                range.end = (uint64_t)start + actualLength;
+                ranges.push_back(range);
+            }
+
+            p += DESCRIPTOR_SIZE;
+        }
+    }
+
+    // Sort ranges by start address
+    std::sort(ranges.begin(), ranges.end(),
+        [](const PhysMemRange& a, const PhysMemRange& b) {
+            return a.start < b.start;
+        });
+
+    return ranges;
+}
 
 SystemInfo GetSystemInfo() {
     SystemInfo info;
@@ -108,6 +252,9 @@ SystemInfo GetSystemInfo() {
         info.totalPhysicalMemoryBytes = memStatus.ullTotalPhys;
         info.totalPhysicalMemoryGB = (memStatus.ullTotalPhys + (1ULL << 29)) / (1ULL << 30);  // Round to nearest GB
     }
+
+    // Get physical memory map (RAM ranges vs MMIO/reserved)
+    info.memoryRanges = GetPhysicalMemoryMap();
 
     return info;
 }
@@ -380,12 +527,21 @@ std::wstring BuildJson(const SystemInfo& sysInfo, const PciDeviceInfo* backupPci
     if (backupPci && backupPci->valid) {
         ss << L"  \"backupBus\": " << (int)backupPci->bus << L",\n";
         ss << L"  \"backupDevice\": " << (int)backupPci->device << L",\n";
-        ss << L"  \"backupFunction\": " << (int)backupPci->function << L"\n";
+        ss << L"  \"backupFunction\": " << (int)backupPci->function << L",\n";
     } else {
         ss << L"  \"backupBus\": 255,\n";
         ss << L"  \"backupDevice\": 255,\n";
-        ss << L"  \"backupFunction\": 255\n";
+        ss << L"  \"backupFunction\": 255,\n";
     }
+
+    // Physical memory map - RAM ranges only (gaps are MMIO/reserved)
+    // Format: "start1-end1,start2-end2,..." (decimal, end is exclusive)
+    std::wostringstream memMapSS;
+    for (size_t i = 0; i < sysInfo.memoryRanges.size(); i++) {
+        if (i > 0) memMapSS << L",";
+        memMapSS << sysInfo.memoryRanges[i].start << L"-" << sysInfo.memoryRanges[i].end;
+    }
+    ss << L"  \"memoryMap\": " << JsonStringOrNull(memMapSS.str()) << L"\n";
 
     ss << L"}\n";
     return ss.str();
@@ -543,7 +699,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             ss << L"[系统信息]\r\n";
             ss << L"CPU: " << g_systemInfo.cpuVendorString << L" - " << g_systemInfo.cpuBrandString << L"\r\n";
             ss << L"内存: " << g_systemInfo.totalPhysicalMemoryGB << L" GB\r\n";
-            ss << L"PCI设备: " << g_pciDevices.size() << L" 个\r\n\r\n";
+            ss << L"PCI设备: " << g_pciDevices.size() << L" 个\r\n";
+            ss << L"内存区域: " << g_systemInfo.memoryRanges.size() << L" 个RAM范围\r\n\r\n";
 
             if (g_systemInfo.cpuVendor == CpuVendor::AMD) {
                 ss << L"✓ 检测到 AMD CPU，支持 AMD-Vi (IOMMU)\r\n\r\n";
