@@ -628,6 +628,7 @@ Application executes
 
 | Version | Date | Changes |
 |---------|------|---------|
+| **1.0.8** | 2026-01-26 | Memory map support: main_pc reads physical RAM ranges from registry, diagnosis skips MMIO/reserved regions to prevent BSOD |
 | **1.0.7** | 2026-01-24 | Added IOTLB invalidation |
 | **1.0.6** | 2026-01-24 | Localized all UI messages to Chinese (removed English technical terms from display) |
 | **1.0.5** | 2026-01-24 | Fixed PCIe enumeration for non-English locales; log_viewer: added device.info support |

@@ -53,8 +53,8 @@
 #define OP_DIAGNOSE_FAILED  6
 #define OP_DIAGNOSE_CANCELLED 7
 
-static const wchar_t* APP_VERSION = L"1.0.7";
-static const wchar_t* APP_TITLE = L"HDC - 副机 v1.0.7";
+static const wchar_t* APP_VERSION = L"1.0.8";
+static const wchar_t* APP_TITLE = L"HDC - 副机 v1.0.8";
 static const wchar_t* CLASS_NAME = L"DMAReaperClass";
 
 //-----------------------------------------------------------------------------
@@ -94,6 +94,11 @@ static DMAReaper::AutoDetectResult g_detectResult;
 
 enum class CpuType { Unknown, Intel, AMD };
 
+struct MemoryRange {
+    uint64_t start;
+    uint64_t end;  // exclusive
+};
+
 struct DeviceConfig {
     // Primary PCI device information (255 = invalid/not detected yet)
     int bus = 255;
@@ -111,6 +116,11 @@ struct DeviceConfig {
     char cpuBrand[128] = {0};
     uint64_t ramSizeGB = 0;
     uint64_t ramSizeBytes = 0;
+
+    // Physical memory map (RAM ranges from main_pc registry)
+    // Gaps between ranges are MMIO/reserved - should NOT be read via DMA
+    std::vector<MemoryRange> memoryMap;
+    std::string memoryMapRaw;  // Raw string for re-serialization
 
     bool valid = false;
     bool usingBackup = false;  // Track if we're using backup PCI info
@@ -235,6 +245,25 @@ static DeviceConfig LoadDeviceConfig(const wchar_t* path) {
         config.cpuType = CpuType::Unknown;
     }
 
+    // Parse physical memory map: "start1-end1,start2-end2,..."
+    char memMapBuf[4096] = {0};
+    if (GetJsonString(json, "memoryMap", memMapBuf, sizeof(memMapBuf))) {
+        config.memoryMapRaw = memMapBuf;
+        const char* p = memMapBuf;
+        while (*p) {
+            uint64_t start = _strtoui64(p, const_cast<char**>(&p), 10);
+            if (*p == '-') {
+                p++;
+                uint64_t end = _strtoui64(p, const_cast<char**>(&p), 10);
+                if (end > start) {
+                    config.memoryMap.push_back({start, end});
+                }
+            }
+            if (*p == ',') p++;
+            else if (*p && *p != ',') break;  // Malformed, stop
+        }
+    }
+
     config.valid = true;
     return config;
 }
@@ -256,7 +285,8 @@ static bool SaveDeviceConfig(const wchar_t* path, const DeviceConfig& config) {
     ss << "  \"function\": " << config.function << ",\n";
     ss << "  \"backupBus\": " << config.backupBus << ",\n";
     ss << "  \"backupDevice\": " << config.backupDevice << ",\n";
-    ss << "  \"backupFunction\": " << config.backupFunction << "\n";
+    ss << "  \"backupFunction\": " << config.backupFunction << ",\n";
+    ss << "  \"memoryMap\": \"" << config.memoryMapRaw << "\"\n";
     ss << "}\n";
 
     std::string json = ss.str();
@@ -417,8 +447,8 @@ static void UpdateButtonStates() {
     // 开始操作: enabled if file loaded, AMD CPU, and PCI info valid
     EnableWindow(g_hBtnStart, hasFile && isAmd && hasPci && !g_running);
 
-    // 诊断: enabled only after 开始操作 succeeded
-    EnableWindow(g_hBtnDiagnose, hasFile && isAmd && hasPci && g_operationSucceeded && !g_running);
+    // 诊断: enabled after file loaded with valid PCI info
+    EnableWindow(g_hBtnDiagnose, hasFile && isAmd && hasPci && !g_running);
 
     // Select button
     EnableWindow(g_hBtnSelect, !g_running);
@@ -712,8 +742,25 @@ static void DiagnoseWorkerThread() {
 
     snprintf(logMsg, sizeof(logMsg), "[*] RAM Size: %llu GB\n", (unsigned long long)g_deviceConfig.ramSizeGB);
     LogToFile(logMsg);
-    snprintf(logMsg, sizeof(logMsg), "[*] Read granularity: 2 MB\n\n");
+    snprintf(logMsg, sizeof(logMsg), "[*] Read granularity: 2 MB\n");
     LogToFile(logMsg);
+
+    // Log memory map info
+    const auto& memMap = g_deviceConfig.memoryMap;
+    if (!memMap.empty()) {
+        snprintf(logMsg, sizeof(logMsg), "[*] Memory map: %zu RAM range(s) from device.info\n", memMap.size());
+        LogToFile(logMsg);
+        for (size_t i = 0; i < memMap.size(); i++) {
+            snprintf(logMsg, sizeof(logMsg), "    Range %zu: 0x%llX - 0x%llX (%llu MB)\n",
+                     i, (unsigned long long)memMap[i].start, (unsigned long long)memMap[i].end,
+                     (unsigned long long)((memMap[i].end - memMap[i].start) / (1024 * 1024)));
+            LogToFile(logMsg);
+        }
+        LogToFile("[*] MMIO/reserved gaps will be skipped\n");
+    } else {
+        LogToFile("[!] No memory map in device.info - scanning all addresses\n");
+    }
+    LogToFile("\n");
 
     DMAReaper reaper;
     DMAReaper::Config config;
@@ -739,9 +786,11 @@ static void DiagnoseWorkerThread() {
     uint64_t totalChunks = totalBytes / CHUNK_SIZE;
     uint64_t failedRegions = 0;
     uint64_t failedChunks = 0;  // Count individual failed chunks for percentage
+    uint64_t skippedChunks = 0; // Chunks skipped due to MMIO/reserved
     uint64_t failStart = 0;
     bool inFailRegion = false;
     uint8_t testBuf[4096];  // Read 4KB at start of each 2MB chunk
+    bool hasMemMap = !memMap.empty();
 
     for (uint64_t chunk = 0; chunk < totalChunks; chunk++) {
         if (g_diagCancelled) {
@@ -759,6 +808,32 @@ static void DiagnoseWorkerThread() {
             prog->totalGB = g_deviceConfig.ramSizeGB;
             prog->percent = (int)((chunk * 100) / totalChunks);
             PostMessage(g_hWnd, WM_DIAG_PROGRESS, 0, (LPARAM)prog);
+        }
+
+        // Skip non-RAM regions (MMIO/reserved) if memory map is available
+        if (hasMemMap) {
+            bool inRam = false;
+            for (const auto& range : memMap) {
+                if (addr >= range.start && addr < range.end) {
+                    inRam = true;
+                    break;
+                }
+                if (range.start > addr) break;  // Ranges are sorted, no need to continue
+            }
+            if (!inRam) {
+                skippedChunks++;
+                // Close any open failed region before skip gap
+                if (inFailRegion) {
+                    snprintf(logMsg, sizeof(logMsg), "[-] Failed region: 0x%016llX - 0x%016llX (%llu MB)\n",
+                             (unsigned long long)failStart,
+                             (unsigned long long)addr,
+                             (unsigned long long)((addr - failStart) / (1024 * 1024)));
+                    LogToFile(logMsg);
+                    failedRegions++;
+                    inFailRegion = false;
+                }
+                continue;
+            }
         }
 
         // Try to read 4KB at start of this 2MB region
@@ -798,21 +873,31 @@ static void DiagnoseWorkerThread() {
 
     reaper.Close();
 
-    // Calculate readable percentage
-    uint64_t scannedChunks = g_diagCancelled ? 0 : totalChunks;
+    // Calculate readable percentage (exclude skipped MMIO chunks from calculation)
+    uint64_t actualScanned = g_diagCancelled ? 0 : (totalChunks - skippedChunks);
     int readablePercent = 100;
-    if (scannedChunks > 0) {
-        readablePercent = (int)(((scannedChunks - failedChunks) * 100) / scannedChunks);
+    if (actualScanned > 0) {
+        readablePercent = (int)(((actualScanned - failedChunks) * 100) / actualScanned);
     }
 
     // Summary
     LogToFile("\n============================================================\n");
     LogToFile("  DIAGNOSIS SUMMARY\n");
     LogToFile("============================================================\n");
-    snprintf(logMsg, sizeof(logMsg), "  Total memory scanned: %llu GB\n", (unsigned long long)g_deviceConfig.ramSizeGB);
+    snprintf(logMsg, sizeof(logMsg), "  Total address space: %llu GB\n", (unsigned long long)g_deviceConfig.ramSizeGB);
     LogToFile(logMsg);
     snprintf(logMsg, sizeof(logMsg), "  Total chunks: %llu (2MB each)\n", (unsigned long long)totalChunks);
     LogToFile(logMsg);
+    if (skippedChunks > 0) {
+        snprintf(logMsg, sizeof(logMsg), "  Skipped chunks: %llu (%llu MB) - MMIO/reserved\n",
+                 (unsigned long long)skippedChunks,
+                 (unsigned long long)(skippedChunks * 2));
+        LogToFile(logMsg);
+        snprintf(logMsg, sizeof(logMsg), "  RAM chunks scanned: %llu (%llu MB)\n",
+                 (unsigned long long)actualScanned,
+                 (unsigned long long)(actualScanned * 2));
+        LogToFile(logMsg);
+    }
     snprintf(logMsg, sizeof(logMsg), "  Failed chunks: %llu (%llu MB)\n",
              (unsigned long long)failedChunks,
              (unsigned long long)(failedChunks * 2));
@@ -881,6 +966,9 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                         ss << L"文件已加载\r\n";
                         ss << L"CPU: " << g_deviceConfig.cpuTypeStr << L"\r\n";
                         ss << L"内存: " << g_deviceConfig.ramSizeGB << L" GB\r\n";
+                        if (!g_deviceConfig.memoryMap.empty()) {
+                            ss << L"内存区域: " << g_deviceConfig.memoryMap.size() << L" 个RAM范围\r\n";
+                        }
 
                         if (g_deviceConfig.hasPciInfo()) {
                             ss << L"地址: " << g_deviceConfig.bus
@@ -992,7 +1080,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (SaveDeviceConfig(g_deviceFilePath.c_str(), g_deviceConfig)) {
                 // Show success message - reboot to Windows
                 MessageBoxW(hWnd,
-                    L"获取信息完毕，请重启主机回到Windows桌面。",
+                    L"获取信息完毕，请！关机！（不是重启）主机回到Windows桌面。",
                     L"HDC - 副机",
                     MB_OK | MB_ICONINFORMATION);
 
