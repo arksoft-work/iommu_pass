@@ -1292,6 +1292,18 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
 // Auto-Detect DMA Device
 //=============================================================================
 
+// SEH-protected DMA read for auto-detect crash prevention.
+// __try/__except cannot be used in functions with C++ objects (e.g. AMD_DEVICE_TABLE_ENTRY),
+// so this is a separate plain-C helper. Catches hardware exceptions from LeechCore
+// when the IOMMU blocks DMA and the FPGA returns an error.
+static bool SafeDmaRead(HANDLE hLC, uint64_t addr, DWORD size, uint8_t* buffer) {
+    __try {
+        return LcRead(hLC, addr, size, buffer) != 0;
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 bool DMAReaper::AutoDetectDmaDevice(uint64_t mmioBase, AutoDetectResult* result) {
     LogVerbose("============================================================\n");
     LogVerbose("  AUTO-DETECT DMA DEVICE\n");
@@ -1324,6 +1336,14 @@ bool DMAReaper::AutoDetectDmaDevice(uint64_t mmioBase, AutoDetectResult* result)
     //-------------------------------------------------------------------------
     // Scan all buses (Bus 1-255, Dev 0)
     //-------------------------------------------------------------------------
+
+    // Disable FPGA retry on error so failed reads return quickly
+    // instead of hanging on retries when IOMMU blocks DMA
+    QWORD prevRetry = 1;
+    LcGetOption(m_hLC, LC_OPT_FPGA_RETRY_ON_ERROR, &prevRetry);
+    LcSetOption(m_hLC, LC_OPT_FPGA_RETRY_ON_ERROR, 0);
+    LogVerbose("[*] FPGA retry on error disabled for scan\n");
+
     LogVerbose("Scanning Bus 1-255, Dev 0...\n");
     LogVerbose("----------------------------------------\n");
 
@@ -1369,67 +1389,53 @@ bool DMAReaper::AutoDetectDmaDevice(uint64_t mmioBase, AutoDetectResult* result)
         Sleep(100);  // Give IOMMU time to process the invalidation
 
         // Test if DMA still works - if it fails, this is our device
-        // If this bus IS our FPGA, ReadBytes will fail (or crash).
-        // Check hdc_debug.log for the last bus tested.
+        // Use SafeDmaRead (SEH-protected) to catch exceptions from LeechCore
+        // when IOMMU blocks DMA and FPGA returns an error
         LogVerbose(" >>> DMA test for Bus %d...", bus);
-        bool canReadAfterInvalidate = ReadBytes(TEST_ADDR, sizeof(testData), testData);
+        bool canReadAfterInvalidate = SafeDmaRead(m_hLC, TEST_ADDR, sizeof(testData), testData);
 
-        // Restore original DTE immediately
+        if (!canReadAfterInvalidate) {
+            // DMA blocked - this is our device!
+            // Don't attempt restore via DMA (it's blocked). DTE resets on reboot.
+            LogVerbose(" BLOCKED!\n\n");
+            LogVerbose("[+] DMA Device Found: Bus %d, Dev 0, Func 0 (ID: 0x%04X)\n", bus, deviceId);
+            LogVerbose("[!] DMA is now blocked. DTE will be restored on reboot.\n");
+
+            if (result) {
+                result->found = true;
+                result->deviceId = deviceId;
+                result->bus = (uint8_t)bus;
+                result->device = 0;
+                result->function = 0;
+            }
+            LcSetOption(m_hLC, LC_OPT_FPGA_RETRY_ON_ERROR, prevRetry);
+            return true;
+        }
+
+        // DMA still works - this is NOT our device. Restore original DTE.
         WriteDeviceTableEntry(deviceTableBase, deviceId, originalDte);
 
-        // Invalidate again so IOMMU re-reads the restored entry
+        // Invalidate so IOMMU re-reads the restored entry
         InvalidateDeviceTableEntry(mmioBase, deviceId);
         if (domainId != 0) {
             InvalidateIotlbPages(mmioBase, domainId);
         }
         Sleep(50);
 
-        // Verify restore by reading back the DTE and checking V flag
+        // Verify restore
         AMD_DEVICE_TABLE_ENTRY restoredDte;
         bool restoreOk = ReadDeviceTableEntry(deviceTableBase, deviceId, restoredDte) &&
                          (restoredDte.qword0 & DTE_V) == (originalDte.qword0 & DTE_V);
-
-        // Also verify DMA works again
         bool canReadAfterRestore = ReadBytes(TEST_ADDR, sizeof(testData), testData);
 
-        if (!canReadAfterInvalidate) {
-            // This device blocked our DMA - it's our board!
-            if (restoreOk && canReadAfterRestore) {
-                LogVerbose(" FOUND! (restore OK)\n\n");
-                LogVerbose("[+] DMA Device: Bus %d, Dev 0, Func 0 (ID: 0x%04X)\n", bus, deviceId);
-
-                if (result) {
-                    result->found = true;
-                    result->deviceId = deviceId;
-                    result->bus = (uint8_t)bus;
-                    result->device = 0;
-                    result->function = 0;
-                }
-                return true;
-            } else {
-                // Found but restore failed - this is a problem
-                LogVerbose(" FOUND but restore FAILED! (flag=%d, dma=%d)\n", restoreOk, canReadAfterRestore);
-                LogVerbose("[-] WARNING: DTE restore failed for Bus %d\n", bus);
-                // Continue anyway - device will be re-enabled after reboot
-                if (result) {
-                    result->found = true;
-                    result->deviceId = deviceId;
-                    result->bus = (uint8_t)bus;
-                    result->device = 0;
-                    result->function = 0;
-                }
-                return true;
-            }
-        }
-
         if (!restoreOk || !canReadAfterRestore) {
-            // Strange: wasn't our device but restore broke something
             LogVerbose(" no (restore issue: flag=%d, dma=%d)\n", restoreOk, canReadAfterRestore);
         } else {
             LogVerbose(" no\n");
         }
     }
 
+    LcSetOption(m_hLC, LC_OPT_FPGA_RETRY_ON_ERROR, prevRetry);
     LogVerbose("\n[-] DMA device not found\n");
     return false;
 }
