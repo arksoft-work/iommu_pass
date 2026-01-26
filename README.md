@@ -628,6 +628,7 @@ Application executes
 
 | Version | Date | Changes |
 |---------|------|---------|
+| **1.0.7** | 2026-01-24 | Added IOTLB invalidation |
 | **1.0.6** | 2026-01-24 | Localized all UI messages to Chinese (removed English technical terms from display) |
 | **1.0.5** | 2026-01-24 | Fixed PCIe enumeration for non-English locales; log_viewer: added device.info support |
 | **1.0.4** | 2026-01-24 | Added backup PCI support: main_pc dropdown for device selection, amd fallback with prompt |

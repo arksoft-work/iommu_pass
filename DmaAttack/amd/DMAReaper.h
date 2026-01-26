@@ -231,7 +231,8 @@ private:
     bool ReadDeviceTableEntry(uint64_t deviceTableBase, uint16_t deviceId, AMD_DEVICE_TABLE_ENTRY& dte);
     bool WriteDeviceTableEntry(uint64_t deviceTableBase, uint16_t deviceId, const AMD_DEVICE_TABLE_ENTRY& dte);
     uint64_t GetDeviceTableSize(uint64_t mmioBase);
-    bool InvalidateDeviceTableEntry(uint64_t mmioBase, uint16_t deviceId);
+    bool InvalidateDeviceTableEntry(uint64_t mmioBase, uint16_t deviceId, bool poll = true);
+    bool InvalidateIotlbPages(uint64_t mmioBase, uint16_t domainId, bool poll = true);
 
     //-------------------------------------------------------------------------
     // Page Table Construction

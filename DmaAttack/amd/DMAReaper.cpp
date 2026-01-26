@@ -525,7 +525,7 @@ bool DMAReaper::WriteDeviceTableEntry(uint64_t deviceTableBase, uint16_t deviceI
     return WriteBytes(dteAddr, sizeof(AMD_DEVICE_TABLE_ENTRY), (const uint8_t*)&dte);
 }
 
-bool DMAReaper::InvalidateDeviceTableEntry(uint64_t mmioBase, uint16_t deviceId) {
+bool DMAReaper::InvalidateDeviceTableEntry(uint64_t mmioBase, uint16_t deviceId, bool poll) {
     // Issue INVALIDATE_DEVTAB_ENTRY command to force IOMMU to re-read DTE from memory
     // This is necessary because IOMMU may cache DTE entries
     //
@@ -624,6 +624,11 @@ bool DMAReaper::InvalidateDeviceTableEntry(uint64_t mmioBase, uint16_t deviceId)
 
     LogVerbose("    New Tail Offset: 0x%llX\n", newTailOffset);
 
+    if (!poll) {
+        LogVerbose("    Fire-and-forget mode (no poll)\n");
+        return true;
+    }
+
     // Wait for command to be fetched by polling head pointer
     // Note: head==tail means command was fetched/validated, not necessarily fully executed
     // For guaranteed completion semantics, should use COMPLETION_WAIT command
@@ -643,6 +648,108 @@ bool DMAReaper::InvalidateDeviceTableEntry(uint64_t mmioBase, uint16_t deviceId)
 
     LogVerbose("[!] Timeout waiting for command fetch\n");
     return true;  // Command was submitted
+}
+
+bool DMAReaper::InvalidateIotlbPages(uint64_t mmioBase, uint16_t domainId, bool poll) {
+    // Issue INVALIDATE_IOMMU_PAGES command (03h) to flush IOTLB for a domain
+    //
+    // Per AMD IOMMU Spec (48882), Figure 46 / Table 36:
+    //   Dword +00: bits [31:12] = PASID[19:0] (must be 0 when GN=0)
+    //   Dword +04: bits [31:28] = Opcode (0x03), bits [15:0] = DomainID
+    //   Dword +08: bits [31:12] = Address[31:12], bit [2] = GN, bit [1] = PDE, bit [0] = S
+    //   Dword +0C: bits [31:0]  = Address[63:32]
+    //
+    // "Invalidate entire domain" pattern: S=1, PDE=1, GN=0, Address[63:12]=all 1s
+
+    LogVerbose("[*] Issuing INVALIDATE_IOMMU_PAGES for DomainID 0x%04X...\n", domainId);
+
+    // Read Command Buffer Base Address Register
+    uint64_t cmdBufReg = ReadU64(mmioBase + AMD_IOMMU_MMIO::CMD_BUF_BASE_LOW);
+    uint64_t cmdBufBase = cmdBufReg & 0x000FFFFFFFFFF000ULL;
+    uint32_t comLen = (uint32_t)((cmdBufReg >> 56) & 0x0F);
+
+    if (comLen < 8 || cmdBufBase == 0) {
+        LogVerbose("[-] Command buffer not configured properly\n");
+        return false;
+    }
+
+    uint64_t entryCount = 1ULL << comLen;
+    uint64_t cmdBufLen = entryCount * 16;
+
+    // Read current head and tail pointers
+    uint64_t headReg = ReadU64(mmioBase + AMD_IOMMU_MMIO::CMD_BUF_HEAD);
+    uint64_t tailReg = ReadU64(mmioBase + AMD_IOMMU_MMIO::CMD_BUF_TAIL);
+    uint64_t headOffset = headReg & 0x7FFF0ULL;
+    uint64_t tailOffset = tailReg & 0x7FFF0ULL;
+
+    if (headOffset >= cmdBufLen || tailOffset >= cmdBufLen) {
+        LogVerbose("[-] Invalid head/tail offset\n");
+        return false;
+    }
+
+    uint64_t newTailOffset = tailOffset + 16;
+    if (newTailOffset >= cmdBufLen) {
+        newTailOffset = 0;
+    }
+
+    if (newTailOffset == headOffset) {
+        LogVerbose("[-] Command buffer full\n");
+        return false;
+    }
+
+    // Build INVALIDATE_IOMMU_PAGES command (invalidate entire domain)
+    uint32_t cmd0 = 0;                                                 // +00: PASID=0 (GN=0, no guest translation)
+    uint32_t cmd1 = (0x03u << 28) | ((uint32_t)domainId & 0xFFFFu);  // +04: opcode=0x03, DomainID[15:0]
+    uint32_t cmd2 = 0xFFFFF000u | (1u << 1) | (1u << 0);             // +08: Addr[31:12]=all 1s, GN=0, PDE=1, S=1
+    uint32_t cmd3 = 0xFFFFFFFFu;                                      // +0C: Addr[63:32]=all 1s
+
+    LogVerbose("    cmd0=0x%08X cmd1=0x%08X cmd2=0x%08X cmd3=0x%08X\n", cmd0, cmd1, cmd2, cmd3);
+
+    // Write command
+    uint64_t cmdAddr = cmdBufBase + tailOffset;
+    if (!WriteU32(cmdAddr + 0, cmd0) ||
+        !WriteU32(cmdAddr + 4, cmd1) ||
+        !WriteU32(cmdAddr + 8, cmd2) ||
+        !WriteU32(cmdAddr + 12, cmd3)) {
+        LogVerbose("[-] Failed to write IOTLB invalidate command\n");
+        return false;
+    }
+
+    LogVerbose("    Command written at: 0x%016llX\n", cmdAddr);
+
+    MemoryBarrier();
+
+    // Update tail pointer
+    uint64_t newTailReg = newTailOffset & 0x7FFF0ULL;
+    if (!WriteU64(mmioBase + AMD_IOMMU_MMIO::CMD_BUF_TAIL, newTailReg)) {
+        LogVerbose("[-] Failed to update tail pointer\n");
+        return false;
+    }
+
+    if (!poll) {
+        LogVerbose("    Fire-and-forget mode (no poll)\n");
+        return true;
+    }
+
+    // Poll head pointer to confirm command was fetched
+    // Note: head==tail only confirms fetch, not execution completion.
+    // For guaranteed synchronization, a COMPLETION_WAIT (01h) should follow.
+    int timeout = 100;
+    while (timeout > 0) {
+        headReg = ReadU64(mmioBase + AMD_IOMMU_MMIO::CMD_BUF_HEAD);
+        headOffset = headReg & 0x7FFF0ULL;
+
+        if (headOffset == newTailOffset) {
+            LogVerbose("[+] IOTLB invalidate command fetched\n");
+            return true;
+        }
+
+        Sleep(1);
+        timeout--;
+    }
+
+    LogVerbose("[!] Timeout waiting for IOTLB invalidate fetch\n");
+    return true;
 }
 
 //=============================================================================
@@ -1138,6 +1245,21 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
 
     LogVerbose("    DTE written and verified\n\n");
 
+    // Invalidate DTE cache so IOMMU re-reads the new identity-mapped entry
+    // This is safe here because we're GRANTING full access (not blocking)
+    LogVerbose("[*] Step 6b: Invalidating DTE cache for DeviceID 0x%04X...\n", deviceId);
+    InvalidateDeviceTableEntry(mmioBase, deviceId);
+
+    // Flush IOTLB so IOMMU discards stale translations
+    uint16_t domainId = (uint16_t)(newDte.qword1 & 0xFFFF);
+    if (domainId != 0) {
+        LogVerbose("[*] Step 6c: Invalidating IOTLB for DomainID 0x%04X...\n", domainId);
+        InvalidateIotlbPages(mmioBase, domainId);
+    }
+
+    Sleep(50);
+    LogVerbose("\n");
+
     //-------------------------------------------------------------------------
     // Step 7: Verify
     //-------------------------------------------------------------------------
@@ -1235,14 +1357,32 @@ bool DMAReaper::AutoDetectDmaDevice(uint64_t mmioBase, AutoDetectResult* result)
             continue;
         }
 
-        Sleep(50);  // Wait for IOMMU to process DTE change
+        // Invalidate DTE cache so IOMMU re-reads the blocking entry
+        // Use poll=false (fire-and-forget) because if this is our DMA device,
+        // polling the head pointer would require DMA which is now blocked.
+        LogVerbose(" invalidating...");
+        InvalidateDeviceTableEntry(mmioBase, deviceId, false);
+        uint16_t domainId = (uint16_t)(originalDte.qword1 & 0xFFFF);
+        if (domainId != 0) {
+            InvalidateIotlbPages(mmioBase, domainId, false);
+        }
+        Sleep(100);  // Give IOMMU time to process the invalidation
 
         // Test if DMA still works - if it fails, this is our device
+        // If this bus IS our FPGA, ReadBytes will fail (or crash).
+        // Check hdc_debug.log for the last bus tested.
+        LogVerbose(" >>> DMA test for Bus %d...", bus);
         bool canReadAfterInvalidate = ReadBytes(TEST_ADDR, sizeof(testData), testData);
 
         // Restore original DTE immediately
         WriteDeviceTableEntry(deviceTableBase, deviceId, originalDte);
-        Sleep(50);  // Wait for IOMMU to process DTE restore
+
+        // Invalidate again so IOMMU re-reads the restored entry
+        InvalidateDeviceTableEntry(mmioBase, deviceId);
+        if (domainId != 0) {
+            InvalidateIotlbPages(mmioBase, domainId);
+        }
+        Sleep(50);
 
         // Verify restore by reading back the DTE and checking V flag
         AMD_DEVICE_TABLE_ENTRY restoredDte;
