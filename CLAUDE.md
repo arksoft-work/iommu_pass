@@ -6,4 +6,4 @@ Security researcher specializing in malware analysis, reverse engineering, and a
 C:\Program Files\Wireshark
 
 ### LeechCore Project Location
-C:\_WS\DeltaForce\Backup\Projects_3rdParty\LeechCore
+D:\_archived\delta-force\Backup\Projects_3rdParty\LeechCore

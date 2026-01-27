@@ -188,6 +188,10 @@ public:
     // Get Device Table base address from IOMMU MMIO registers
     uint64_t GetDeviceTableBase(uint64_t mmioBase);
 
+    // Check if FPGA reports its own bus:dev:fn via USB (no DMA needed)
+    // Returns true if available, fills outDeviceId with (bus<<8)|(dev<<3)|func
+    bool TryGetFpgaDeviceId(uint16_t* outDeviceId);
+
     // Auto-detect DMA device by self-sabotage test
     // Temporarily invalidates each device's DTE to find which one is our DMA board
     bool AutoDetectDmaDevice(uint64_t mmioBase, AutoDetectResult* result);

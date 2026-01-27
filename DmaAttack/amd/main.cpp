@@ -53,8 +53,8 @@
 #define OP_DIAGNOSE_FAILED  6
 #define OP_DIAGNOSE_CANCELLED 7
 
-static const wchar_t* APP_VERSION = L"1.0.8";
-static const wchar_t* APP_TITLE = L"HDC - 副机 v1.0.8";
+static const wchar_t* APP_VERSION = L"1.0.9";
+static const wchar_t* APP_TITLE = L"HDC - 副机 v1.0.9";
 static const wchar_t* CLASS_NAME = L"DMAReaperClass";
 
 //-----------------------------------------------------------------------------
@@ -496,6 +496,57 @@ static void DetectWorkerThread() {
 
     LogToFile("[+] DMA device connected\n\n");
 
+    //-------------------------------------------------------------------------
+    // Fast path: FPGA reports its own bus:dev:fn via USB (no DMA, no crash risk)
+    //-------------------------------------------------------------------------
+    uint16_t fpgaDevId = 0;
+    if (reaper.TryGetFpgaDeviceId(&fpgaDevId)) {
+        uint8_t bus = (uint8_t)(fpgaDevId >> 8);
+        uint8_t dev = (uint8_t)((fpgaDevId >> 3) & 0x1F);
+        uint8_t func = (uint8_t)(fpgaDevId & 0x07);
+
+        snprintf(logMsg, sizeof(logMsg), "[+] FPGA reports PCIe ID: Bus %d, Dev %d, Func %d (0x%04X)\n",
+                 bus, dev, func, fpgaDevId);
+        LogToFile(logMsg);
+
+        g_detectResult = DMAReaper::AutoDetectResult();
+        g_detectResult.found = true;
+        g_detectResult.deviceId = fpgaDevId;
+        g_detectResult.bus = bus;
+        g_detectResult.device = dev;
+        g_detectResult.function = func;
+
+        wchar_t uiMsg[256];
+        swprintf(uiMsg, 256, L"检测成功!\r\n地址: %d:%d:%d\r\n", bus, dev, func);
+        LogToUI(uiMsg);
+
+        reaper.Close();
+        EncryptAndSaveLog();
+        g_running = false;
+        PostMessage(g_hWnd, WM_OPERATION_DONE, OP_DETECT_SUCCESS, 0);
+        return;
+    }
+
+    //-------------------------------------------------------------------------
+    // Fallback: scan (requires U盘 system to avoid crash)
+    //-------------------------------------------------------------------------
+    LogToFile("[*] FPGA device ID not available, falling back to scan...\n");
+
+    int warnResult = MessageBoxW(g_hWnd,
+        L"板子未自报地址，需要扫描检测。\n\n"
+        L"请确保主机在U盘系统，直接在Windows桌面运行此步骤可能导致意外。\n\n继续吗？",
+        L"HDC - 副机",
+        MB_YESNO | MB_ICONWARNING);
+    if (warnResult != IDYES) {
+        LogToFile("[*] User cancelled scan\n");
+        LogToUI(L"用户取消\r\n");
+        reaper.Close();
+        EncryptAndSaveLog();
+        g_running = false;
+        PostMessage(g_hWnd, WM_OPERATION_DONE, OP_DETECT_FAILED, 0);
+        return;
+    }
+
     uint64_t mmioBase = reaper.FindIommuMmioBase();
     if (mmioBase == 0) {
         LogToFile("[-] ERROR: IOMMU not found\n");
@@ -527,7 +578,7 @@ static void DetectWorkerThread() {
 
         EncryptAndSaveLog();
         g_running = false;
-        PostMessage(g_hWnd, WM_OPERATION_DONE, OP_DETECT_SUCCESS, 0);
+        PostMessage(g_hWnd, WM_OPERATION_DONE, OP_DETECT_SUCCESS, 1);  // 1 = scan path, needs restart
     } else {
         LogToFile("[-] DMA device not found\n");
         LogToUI(L"检测失败\r\n");
@@ -1001,15 +1052,6 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                     }
                 }
 
-                // Warning: must run in USB system
-                int result = MessageBoxW(hWnd,
-                    L"请确保主机在U盘系统，直接在Windows桌面运行此步骤可能导致意外。\n\n继续吗？",
-                    L"HDC - 副机",
-                    MB_YESNO | MB_ICONWARNING);
-                if (result != IDYES) {
-                    return 0;
-                }
-
                 g_running = true;
                 UpdateButtonStates();
                 SetWindowTextW(g_hEditLog, L"");
@@ -1078,11 +1120,21 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             g_deviceConfig.function = g_detectResult.function;
 
             if (SaveDeviceConfig(g_deviceFilePath.c_str(), g_deviceConfig)) {
-                // Show success message - reboot to Windows
-                MessageBoxW(hWnd,
-                    L"获取信息完毕，请！关机！（不是重启）主机回到Windows桌面。",
-                    L"HDC - 副机",
-                    MB_OK | MB_ICONINFORMATION);
+                // lParam: 0 = fast path (FPGA self-reported, no restart needed)
+                //         1 = scan path (DTE modified, needs restart)
+                bool needsRestart = (lParam != 0);
+
+                if (needsRestart) {
+                    MessageBoxW(hWnd,
+                        L"获取信息完毕，请！关机！（不是重启）主机回到Windows桌面。",
+                        L"HDC - 副机",
+                        MB_OK | MB_ICONINFORMATION);
+                } else {
+                    MessageBoxW(hWnd,
+                        L"获取信息完毕，可以继续下一步操作。",
+                        L"HDC - 副机",
+                        MB_OK | MB_ICONINFORMATION);
+                }
 
                 // Update UI
                 std::wostringstream ss;
@@ -1090,7 +1142,11 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                 ss << L"地址: " << g_deviceConfig.bus
                    << L":" << g_deviceConfig.device
                    << L":" << g_deviceConfig.function << L"\r\n";
-                ss << L"\r\n配置已保存。请重启主机回到Windows桌面后继续操作。\r\n";
+                if (needsRestart) {
+                    ss << L"\r\n配置已保存。请重启主机回到Windows桌面后继续操作。\r\n";
+                } else {
+                    ss << L"\r\n配置已保存。可以直接点击'开始操作'。\r\n";
+                }
                 SetWindowTextW(g_hEditLog, ss.str().c_str());
             }
             break;

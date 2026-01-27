@@ -1289,6 +1289,20 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
 }
 
 //=============================================================================
+// FPGA Device ID Query (USB-only, no DMA)
+//=============================================================================
+
+bool DMAReaper::TryGetFpgaDeviceId(uint16_t* outDeviceId) {
+    if (!m_hLC || !outDeviceId) return false;
+    QWORD val = 0;
+    if (LcGetOption(m_hLC, LC_OPT_FPGA_DEVICE_ID, &val) && val != 0) {
+        *outDeviceId = (uint16_t)val;
+        return true;
+    }
+    return false;
+}
+
+//=============================================================================
 // Auto-Detect DMA Device
 //=============================================================================
 
