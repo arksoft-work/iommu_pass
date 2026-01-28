@@ -51,7 +51,7 @@ bool DMAReaper::Initialize(const char* device, const char* remote) {
     m_hLC = LcCreateEx(&config, &pErrorInfo);
 
     if (!m_hLC) {
-        LogUI("[-] Unable to initialize DMA device\n");
+        LogUI("[-] 无法初始化设备\n");
         if (pErrorInfo) {
             if (pErrorInfo->cwszUserText > 0) {
                 LogVerbose("[-] Error: %S\n", pErrorInfo->wszUserText);
@@ -65,7 +65,7 @@ bool DMAReaper::Initialize(const char* device, const char* remote) {
         LcMemFree(pErrorInfo);
     }
 
-    LogUI("[+] DMA device connected\n");
+    LogUI("[+] 设备连接成功\n");
     LogVerbose("[+] LeechCore device initialized: %s\n", config.szDeviceName);
     return true;
 }
@@ -330,12 +330,12 @@ uint64_t DMAReaper::ScanForDmarTable(int maxAttempts) {
 //-----------------------------------------------------------------------------
 
 uint64_t DMAReaper::FindIommuMmioBase() {
-    LogUI("[*] Scanning for IOMMU...\n");
+    LogUI("[*] 查找关键数据...\n");
     LogVerbose("[*] Searching for Intel VT-d MMIO base...\n");
 
     uint64_t tableAddr = ScanForDmarTable(m_config.intensity);
     if (tableAddr == 0) {
-        LogUI("[-] Failed to find DMAR table\n");
+        LogUI("[-] 查找关键数据失败 - 1\n");
         LogVerbose("[-] Failed to find DMAR ACPI table\n");
         return 0;
     }
@@ -373,7 +373,7 @@ uint64_t DMAReaper::FindIommuMmioBase() {
 
         if (structType == 0x0000 && offset + sizeof(DMAR_DRHD) <= dmarHeader.Header.Length) {
             DMAR_DRHD* drhd = (DMAR_DRHD*)(tableData.data() + offset);
-            LogUI("[+] IOMMU found\n");
+            LogUI("[+] IOMMU 找到\n");
             LogVerbose("[+] Found DRHD: Segment=%d, Flags=0x%02X\n", drhd->Segment, drhd->Flags);
             LogVerbose("[+] Intel VT-d MMIO Base: 0x%016llX\n", drhd->RegisterBase);
             return drhd->RegisterBase;
@@ -382,7 +382,7 @@ uint64_t DMAReaper::FindIommuMmioBase() {
         offset += structLength;
     }
 
-    LogUI("[-] IOMMU not configured\n");
+    LogUI("[-] IOMMU 无配置\n");
     LogVerbose("[-] No DRHD structure found in DMAR table\n");
     return 0;
 }
@@ -810,14 +810,14 @@ bool DMAReaper::AutoDetectDmaDevice(uint64_t mmioBase, AutoDetectResult* result)
 
     if (!ReadIommuCapabilities(mmioBase)) {
         LogVerbose("[-] Cannot read IOMMU capabilities - scan may not work\n");
-        LogUI("[-] Failed to read IOMMU info\n");
+        LogUI("[-] 读取兼容性失败 - 1\n");
     }
 
     if (m_capsRead && !m_translationEnabled) {
         LogVerbose("[!] VT-d translation is DISABLED (GSTS.TES=0)\n");
         LogVerbose("[!] Clearing RTEs will have no effect - IOMMU is not enforcing.\n");
         LogVerbose("[!] AutoDetect cannot work without active VT-d translation.\n");
-        LogUI("[-] IOMMU translation not active\n");
+        LogUI("[-] 关键数据没有开启转变\n");
         return false;
     }
 
@@ -934,7 +934,7 @@ bool DMAReaper::AutoDetectDmaDevice(uint64_t mmioBase, AutoDetectResult* result)
     } catch (const std::exception& e) {
         LogVerbose("\n[!] FATAL: Unhandled exception in AutoDetect: %s\n", e.what());
         LogVerbose("[!] This likely means IOMMU MMIO registers are not accessible via DMA.\n");
-        LogUI("[-] Error: IOMMU registers not accessible\n");
+        LogUI("[-] 错误：没发现关键数据\n");
         return false;
     }
 }
@@ -1160,7 +1160,7 @@ uint64_t DMAReaper::BuildIdentityPageTables(uint64_t baseAddr) {
  * @return true if RTE verified successfully
  */
 bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
-    LogUI("[*] Applying protection...\n");
+    LogUI("[*] 处理中...\n");
     LogVerbose("\n============================================================\n");
     LogVerbose("  Intel VT-d Preemptive Protection\n");
     LogVerbose("============================================================\n");
@@ -1192,7 +1192,6 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
     if (m_capsRead && !m_translationEnabled) {
         LogVerbose("[!] VT-d translation is DISABLED (GSTS.TES=0)\n");
         LogVerbose("[!] Page table modifications may have no effect.\n");
-        LogUI("[!] Warning: IOMMU translation not active\n");
     }
 
     if (m_capsRead) {
@@ -1206,7 +1205,6 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
         LogVerbose("[!] MMIO read failed, falling back to RAM scanner...\n");
         rootTableBase = ScanForRootTable();
         if (rootTableBase == 0) {
-            LogUI("[-] Failed to locate root table\n");
             LogVerbose("[-] Root Table not found via MMIO or RAM scan\n");
             return false;
         }
@@ -1263,7 +1261,6 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
             if (sagaw & 0x01) LogVerbose(" 30-bit");
             if (sagaw & 0x08) LogVerbose(" 57-bit");
             LogVerbose("\n");
-            LogUI("[!] Warning: 48-bit page tables may not be supported\n");
         } else {
             LogVerbose("[+] SAGAW=0x%X - 48-bit addressing supported\n\n", sagaw);
         }
@@ -1271,17 +1268,15 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
         LogVerbose("[!] Capabilities not available, assuming 48-bit SAGAW\n\n");
     }
 
-    LogUI("[*] Building page tables...\n");
     LogVerbose("[*] Step 6: Building identity-mapped page tables...\n");
     uint64_t pageTableRoot = BuildIdentityPageTables(pageTableBase);
     if (pageTableRoot == 0) {
-        LogUI("[-] Failed to build page tables\n");
         LogVerbose("[-] Failed to build identity-mapped page tables\n");
         return false;
     }
     LogVerbose("[+] Page table root (PML4): 0x%016llX\n\n", pageTableRoot);
 
-    LogUI("[*] Configuring device...\n");
+    LogUI("[*] 正在配置...\n");
     LogVerbose("[*] Step 7: Creating Context Table Entry for devfn=0x%02X...\n", devfn);
 
     uint8_t contextTable[0x1000] = {0};
@@ -1312,7 +1307,6 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
                newRte.lo, newContextTableBase);
 
     if (!WriteRootTableEntry(rootTableBase, bus, newRte)) {
-        LogUI("[-] Failed to configure device\n");
         LogVerbose("[-] Failed to write Root Table Entry for bus %02X\n", bus);
         return false;
     }
@@ -1324,7 +1318,7 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
     }
     LogVerbose("[+] Root Table Entry written and reinforced\n\n");
 
-    LogUI("[*] Invalidating IOMMU caches...\n");
+    LogUI("[*] 最后一步操作...\n");
     LogVerbose("[*] Step 9: Invalidating VT-d caches (context-cache + IOTLB)...\n");
     LogVerbose("    This forces the IOMMU to re-read the Root/Context table entries\n");
     LogVerbose("    and re-translate using our new identity-mapped page tables.\n");
@@ -1332,7 +1326,6 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
     bool invalidateOk = InvalidateVtdCaches(mmioBase);
     if (!invalidateOk) {
         LogVerbose("[!] Cache invalidation may have failed - IOMMU might not see new entries\n");
-        LogUI("[!] Warning: Cache invalidation uncertain\n");
     } else {
         LogVerbose("[+] VT-d caches invalidated successfully\n\n");
     }
@@ -1380,9 +1373,9 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
     LogVerbose("============================================================\n\n");
 
     if (verified) {
-        LogUI("[+] Protection applied successfully\n");
+        LogUI("[+] 操作成功\n");
     } else {
-        LogUI("[-] Protection applied but verification failed\n");
+        LogUI("[-] 操作结束\n");
     }
 
     return verified;
@@ -1390,7 +1383,6 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
     } catch (const std::exception& e) {
         LogVerbose("\n[!] FATAL: Unhandled exception in PreemptiveProtect: %s\n", e.what());
         LogVerbose("[!] This likely means IOMMU MMIO registers are not accessible via DMA.\n");
-        LogUI("[-] Error: IOMMU registers not accessible\n");
         return false;
     }
 }
