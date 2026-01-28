@@ -54,7 +54,7 @@
 #define OP_DIAGNOSE_CANCELLED 7
 
 static const wchar_t* APP_VERSION = L"1.1.0";
-static const wchar_t* APP_TITLE = L"HDC - 副机 v1.1.0";
+static const wchar_t* APP_TITLE = L"HDC - 副机 (Intel) v1.1.0";
 static const wchar_t* CLASS_NAME = L"DMAReaperClass";
 
 //-----------------------------------------------------------------------------
@@ -484,7 +484,7 @@ static void DetectWorkerThread() {
     config.ramSizeGB = g_deviceConfig.ramSizeGB;
     reaper.SetConfig(config);
     reaper.SetLogCallback(OnLogMessage, nullptr);
-    reaper.OpenLogFile("debug.log");
+    //reaper.OpenLogFile("debug.log");
 
     if (!reaper.Initialize("fpga", nullptr)) {
         LogToFile("[-] ERROR: Failed to connect to DMA device\n");

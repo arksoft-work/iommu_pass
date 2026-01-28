@@ -54,7 +54,7 @@
 #define OP_DIAGNOSE_CANCELLED 7
 
 static const wchar_t* APP_VERSION = L"1.1.0";
-static const wchar_t* APP_TITLE = L"HDC - 副机 v1.1.0";
+static const wchar_t* APP_TITLE = L"HDC - 副机 (AMD) v1.1.0";
 static const wchar_t* CLASS_NAME = L"DMAReaperClass";
 
 //-----------------------------------------------------------------------------
