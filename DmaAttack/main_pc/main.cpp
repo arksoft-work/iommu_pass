@@ -27,8 +27,8 @@ namespace {
 // Version
 //-----------------------------------------------------------------------------
 
-static const wchar_t* APP_VERSION = L"1.0.6";
-static const wchar_t* APP_TITLE = L"HDC - 主机 v1.0.6";
+static const wchar_t* APP_VERSION = L"1.1.0";
+static const wchar_t* APP_TITLE = L"HDC - 主机 v1.1.0";
 
 //-----------------------------------------------------------------------------
 // Control IDs
