@@ -484,7 +484,7 @@ static void DetectWorkerThread() {
     config.ramSizeGB = g_deviceConfig.ramSizeGB;
     reaper.SetConfig(config);
     reaper.SetLogCallback(OnLogMessage, nullptr);
-    //reaper.OpenLogFile("debug.log");
+    // reaper.OpenLogFile("debug.log");
 
     if (!reaper.Initialize("fpga", nullptr)) {
         LogToFile("[-] ERROR: Failed to connect to DMA device\n");
@@ -621,7 +621,7 @@ static void StartWorkerThread() {
     config.ramSizeGB = g_deviceConfig.ramSizeGB;
     reaper.SetConfig(config);
     reaper.SetLogCallback(OnLogMessage, nullptr);
-    reaper.OpenLogFile("debug.log");
+    // reaper.OpenLogFile("debug.log");
 
     if (!reaper.Initialize("fpga", nullptr)) {
         LogToFile("[-] ERROR: Failed to connect to DMA device\n");
@@ -822,7 +822,7 @@ static void DiagnoseWorkerThread() {
     config.ramSizeGB = g_deviceConfig.ramSizeGB;
     reaper.SetConfig(config);
     reaper.SetLogCallback(OnLogMessage, nullptr);
-    reaper.OpenLogFile("debug.log");
+    // reaper.OpenLogFile("debug.log");
 
     if (!reaper.Initialize("fpga", nullptr)) {
         LogToFile("[-] ERROR: Failed to connect to DMA device\n");

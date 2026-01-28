@@ -1211,6 +1211,16 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
     }
     LogVerbose("[+] Root Table Base: 0x%016llX\n\n", rootTableBase);
 
+    //-------------------------------------------------------------------------
+    // Step 2b: Check if already configured
+    //-------------------------------------------------------------------------
+    LogVerbose("[*] Step 2b: Checking current state...\n");
+    if (IsAlreadyConfigured(rootTableBase, deviceId, mmioBase)) {
+        LogUI("[+] 设备已配置!\n");
+        return true;
+    }
+    LogVerbose("\n");
+
     LogVerbose("[*] Step 3: Reading Root Table Entry for bus %02X...\n", bus);
     INTEL_ROOT_TABLE_ENTRY currentRte;
     if (!ReadRootTableEntry(rootTableBase, bus, currentRte)) {
@@ -1385,6 +1395,121 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
         LogVerbose("[!] This likely means IOMMU MMIO registers are not accessible via DMA.\n");
         return false;
     }
+}
+
+//-----------------------------------------------------------------------------
+// Verification Helpers
+//-----------------------------------------------------------------------------
+
+bool DMAReaper::VerifyPageTables(uint64_t pageTableRoot, int numGbToMap) {
+    LogVerbose("[*] Verifying page tables...\n");
+
+    // Read PML4
+    uint8_t pml4[0x1000];
+    if (!ReadBytes(pageTableRoot, 0x1000, pml4)) {
+        LogVerbose("    [-] Cannot read PML4 at 0x%016llX\n", pageTableRoot);
+        return false;
+    }
+
+    uint64_t* pml4Entries = (uint64_t*)pml4;
+    if (!(pml4Entries[0] & 0x1)) {
+        LogVerbose("    [-] PML4[0] not present\n");
+        return false;
+    }
+
+    uint64_t pdptAddr = pml4Entries[0] & 0x000FFFFFFFFFF000ULL;
+
+    // Read PDPT
+    uint8_t pdpt[0x1000];
+    if (!ReadBytes(pdptAddr, 0x1000, pdpt)) {
+        LogVerbose("    [-] Cannot read PDPT at 0x%016llX\n", pdptAddr);
+        return false;
+    }
+
+    uint64_t* pdptEntries = (uint64_t*)pdpt;
+
+    // Verify expected number of PDPT entries are present and writable
+    int validEntries = 0;
+    for (int i = 0; i < numGbToMap && i < 512; i++) {
+        uint64_t entry = pdptEntries[i];
+        if ((entry & 0x3) == 0x3) {  // Present + Writable
+            validEntries++;
+        }
+    }
+
+    if (validEntries != numGbToMap) {
+        LogVerbose("    [-] PDPT has %d valid entries, expected %d\n", validEntries, numGbToMap);
+        return false;
+    }
+
+    LogVerbose("    [+] Page tables valid (PML4 + PDPT with %d GB)\n", numGbToMap);
+    return true;
+}
+
+bool DMAReaper::IsAlreadyConfigured(uint64_t rootTableBase, uint16_t deviceId, uint64_t mmioBase) {
+    LogVerbose("[*] Checking if already configured...\n");
+
+    uint8_t bus = (deviceId >> 8) & 0xFF;
+    uint8_t dev = (deviceId >> 3) & 0x1F;
+    uint8_t func = deviceId & 0x07;
+    uint8_t devfn = (dev << 3) | func;
+
+    // Read current RTE
+    INTEL_ROOT_TABLE_ENTRY rte;
+    if (!ReadRootTableEntry(rootTableBase, bus, rte)) {
+        LogVerbose("    Cannot read RTE\n");
+        return false;
+    }
+
+    // Check if RTE is present
+    if (!rte.IsPresent()) {
+        LogVerbose("    RTE not present\n");
+        return false;
+    }
+
+    uint64_t contextTableBase = rte.GetContextTablePtr();
+    LogVerbose("    RTE Present, CTP=0x%016llX\n", contextTableBase);
+
+    // Read current CTE
+    INTEL_CONTEXT_TABLE_ENTRY cte;
+    if (!ReadContextTableEntry(contextTableBase, devfn, cte)) {
+        LogVerbose("    Cannot read CTE\n");
+        return false;
+    }
+
+    // Check CTE fields
+    bool present = cte.IsPresent();
+    int translationType = cte.GetTranslationType();
+    int agaw = cte.GetAddressWidth();
+    uint64_t pageTablePtr = cte.GetPageTablePtr();
+
+    LogVerbose("    Current CTE: Present=%d, TT=%d, AGAW=%d\n", present, translationType, agaw);
+    LogVerbose("    Page Table: 0x%016llX\n", pageTablePtr);
+
+    // Expected configuration: Present=1, TT=1, AGAW=2 (48-bit)
+    if (!present || translationType != 1 || agaw != 2) {
+        LogVerbose("    Not configured yet\n");
+        return false;
+    }
+
+    // Page table pointer must be non-zero
+    if (pageTablePtr == 0) {
+        LogVerbose("    Page table pointer is NULL\n");
+        return false;
+    }
+
+    // Verify page tables at that location are valid
+    int numGbToMap = (int)m_config.ramSizeGB;
+    if (numGbToMap <= 0) numGbToMap = 64;
+    if (numGbToMap > 512) numGbToMap = 512;
+
+    if (!VerifyPageTables(pageTablePtr, numGbToMap)) {
+        LogVerbose("    Page tables invalid\n");
+        return false;
+    }
+
+    LogVerbose("[+] Already configured correctly\n");
+    return true;
 }
 
 //-----------------------------------------------------------------------------

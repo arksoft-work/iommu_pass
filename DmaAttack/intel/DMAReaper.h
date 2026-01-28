@@ -360,6 +360,10 @@ private:
     bool ScanRootTable(uint64_t rootTableBase);
     bool AnalyzePageTableRanges(uint64_t pageTableRoot, int level);
 
+    // Verification helpers
+    bool VerifyPageTables(uint64_t pageTableRoot, int numGbToMap);
+    bool IsAlreadyConfigured(uint64_t rootTableBase, uint16_t deviceId, uint64_t mmioBase);
+
     //-------------------------------------------------------------------------
     // IOMMU Capability & Invalidation
     //-------------------------------------------------------------------------
