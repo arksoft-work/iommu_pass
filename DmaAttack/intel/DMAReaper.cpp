@@ -9,6 +9,8 @@
 #include <cstring>
 #include <stdexcept>
 
+static bool SafeDmaRead(HANDLE hLC, uint64_t addr, DWORD size, uint8_t* buffer);
+
 //-----------------------------------------------------------------------------
 // Constructor / Destructor
 //-----------------------------------------------------------------------------
@@ -373,8 +375,112 @@ uint64_t DMAReaper::FindIommuMmioBase() {
 }
 
 uint64_t DMAReaper::GetRootTableBase(uint64_t mmioBase) {
-    uint64_t rtaddr = ReadU64(mmioBase + INTEL_VTD_MMIO::RTADDR_REG);
-    return rtaddr & 0xFFFFFFFFFFFFF000ULL;
+    try {
+        uint64_t rtaddr = ReadU64(mmioBase + INTEL_VTD_MMIO::RTADDR_REG);
+        return rtaddr & 0xFFFFFFFFFFFFF000ULL;
+    } catch (const std::exception& e) {
+        LogVerbose("[-] Failed to read RTADDR_REG from MMIO 0x%016llX: %s\n", mmioBase, e.what());
+        LogVerbose("    IOMMU MMIO registers may not be accessible via DMA.\n");
+        LogVerbose("    This happens when the FPGA cannot read hardware MMIO regions.\n");
+        return 0;
+    }
+}
+
+uint64_t DMAReaper::ScanForRootTable() {
+    LogVerbose("[*] Scanning RAM for Root Table (4KB-aligned, 256 entries)...\n");
+    LogVerbose("    This may take 30-60 seconds...\n");
+
+    const uint64_t searchStart = 0x10000;        // Start at 64KB
+    const uint64_t searchEnd   = 0x100000000ULL; // End at 4GB
+    const uint64_t stride      = 0x1000;         // 4KB stride
+    const size_t   rtSize      = 256 * 16;       // 256 entries × 16 bytes = 4KB
+
+    uint64_t candidatesChecked = 0;
+    uint64_t candidatesWithValidEntries = 0;
+
+    for (uint64_t addr = searchStart; addr < searchEnd; addr += stride) {
+        candidatesChecked++;
+
+        // Progress log every 100MB (25600 pages)
+        if (candidatesChecked % 25600 == 0) {
+            LogVerbose("    Scanned %llu MB...\n", (addr - searchStart) / (1024 * 1024));
+        }
+
+        // Read the 4KB candidate page
+        std::vector<uint8_t> page(rtSize);
+        if (!SafeDmaRead(m_hLC, addr, (DWORD)rtSize, page.data())) {
+            continue; // Skip if we can't read this page
+        }
+
+        // Parse as Root Table (256 entries × 16 bytes)
+        uint64_t* entries = reinterpret_cast<uint64_t*>(page.data());
+
+        int validEntries = 0;
+        int validEntriesWithGoodCtp = 0;
+
+        for (int bus = 0; bus < 256; bus++) {
+            uint64_t rte_lo = entries[bus * 2 + 0];
+            uint64_t rte_hi = entries[bus * 2 + 1];
+
+            // Check if entry is Present (bit 0)
+            if ((rte_lo & 1) == 0) {
+                continue; // Not present, skip
+            }
+
+            validEntries++;
+
+            // Extract Context Table Pointer (bits 63:12)
+            uint64_t ctp = rte_lo & 0xFFFFFFFFFFFFF000ULL;
+
+            // Sanity checks for CTP:
+            // 1. Must be 4KB-aligned (already guaranteed by mask)
+            // 2. Should not be zero
+            // 3. Should be in reasonable range (< 4GB for typical IOMMU structures)
+            // 4. Should not point to MMIO range (typically 0xF0000000-0xFFFFFFFF)
+            if (ctp == 0 || ctp >= 0xF0000000) {
+                continue; // Invalid CTP
+            }
+
+            validEntriesWithGoodCtp++;
+        }
+
+        // Heuristics to identify a Root Table:
+        // - Should have at least 1 valid entry (at least one PCIe bus is populated)
+        // - Should not have too many valid entries (> 32 would be unusual)
+        // - Valid entries should have reasonable CTP addresses
+        if (validEntries >= 1 && validEntries <= 32 && validEntriesWithGoodCtp >= 1) {
+            candidatesWithValidEntries++;
+
+            // Additional confidence check: read one of the Context Tables to verify it exists
+            uint64_t firstValidCtp = 0;
+            for (int bus = 0; bus < 256; bus++) {
+                uint64_t rte_lo = entries[bus * 2 + 0];
+                if ((rte_lo & 1) != 0) {
+                    firstValidCtp = rte_lo & 0xFFFFFFFFFFFFF000ULL;
+                    break;
+                }
+            }
+
+            if (firstValidCtp != 0) {
+                // Try to read the first 64 bytes of the Context Table
+                std::vector<uint8_t> ctSample(64);
+                if (SafeDmaRead(m_hLC, firstValidCtp, 64, ctSample.data())) {
+                    LogVerbose("[+] Found candidate Root Table at 0x%016llX\n", addr);
+                    LogVerbose("    Valid entries: %d, Valid with good CTP: %d\n",
+                               validEntries, validEntriesWithGoodCtp);
+                    LogVerbose("    First CTP: 0x%016llX (readable)\n", firstValidCtp);
+                    LogVerbose("    Candidates checked: %llu, with valid entries: %llu\n",
+                               candidatesChecked, candidatesWithValidEntries);
+                    return addr;
+                }
+            }
+        }
+    }
+
+    LogVerbose("[-] Root Table not found in RAM range 0x%llX-0x%llX\n", searchStart, searchEnd);
+    LogVerbose("    Candidates checked: %llu, with valid entries: %llu\n",
+               candidatesChecked, candidatesWithValidEntries);
+    return 0;
 }
 
 //=============================================================================
@@ -446,40 +552,50 @@ bool DMAReaper::WriteBufferFlush(uint64_t mmioBase) {
     if (!m_rwbfRequired) return true;  // Not needed on this hardware
 
     LogVerbose("    [WBF] Write-buffer flush...");
-    uint32_t gsts = ReadU32(mmioBase + INTEL_VTD_MMIO::GSTS_REG);
-    WriteU32(mmioBase + INTEL_VTD_MMIO::GCMD_REG, gsts | INTEL_VTD_GCMD::WBF);
+    try {
+        uint32_t gsts = ReadU32(mmioBase + INTEL_VTD_MMIO::GSTS_REG);
+        WriteU32(mmioBase + INTEL_VTD_MMIO::GCMD_REG, gsts | INTEL_VTD_GCMD::WBF);
 
-    // Poll GSTS.WBFS until clear (indicates flush complete)
-    for (int i = 0; i < 1000; i++) {
-        uint32_t status = ReadU32(mmioBase + INTEL_VTD_MMIO::GSTS_REG);
-        if (!(status & INTEL_VTD_GSTS::WBFS)) {
-            LogVerbose(" done (%d polls)\n", i + 1);
-            return true;
+        // Poll GSTS.WBFS until clear (indicates flush complete)
+        for (int i = 0; i < 1000; i++) {
+            uint32_t status = ReadU32(mmioBase + INTEL_VTD_MMIO::GSTS_REG);
+            if (!(status & INTEL_VTD_GSTS::WBFS)) {
+                LogVerbose(" done (%d polls)\n", i + 1);
+                return true;
+            }
+            Sleep(1);
         }
-        Sleep(1);
+        LogVerbose(" TIMEOUT\n");
+        return false;
+    } catch (const std::exception& e) {
+        LogVerbose(" FAILED (MMIO not accessible: %s)\n", e.what());
+        return false;
     }
-    LogVerbose(" TIMEOUT\n");
-    return false;
 }
 
 bool DMAReaper::InvalidateContextCacheViaReg(uint64_t mmioBase) {
     LogVerbose("    [CCMD] Register-based context-cache invalidation (global)...");
 
-    // ICC=1 (bit 63), CIRG=01b (bits 62:61) = Global invalidation
-    uint64_t ccmdVal = (1ULL << 63) | (1ULL << 61);
-    WriteU64(mmioBase + INTEL_VTD_MMIO::CCMD_REG, ccmdVal);
+    try {
+        // ICC=1 (bit 63), CIRG=01b (bits 62:61) = Global invalidation
+        uint64_t ccmdVal = (1ULL << 63) | (1ULL << 61);
+        WriteU64(mmioBase + INTEL_VTD_MMIO::CCMD_REG, ccmdVal);
 
-    // Poll ICC bit (63) until it clears = invalidation complete
-    for (int i = 0; i < 1000; i++) {
-        uint64_t ccmd = ReadU64(mmioBase + INTEL_VTD_MMIO::CCMD_REG);
-        if (!(ccmd & (1ULL << 63))) {
-            LogVerbose(" done (%d polls)\n", i + 1);
-            return true;
+        // Poll ICC bit (63) until it clears = invalidation complete
+        for (int i = 0; i < 1000; i++) {
+            uint64_t ccmd = ReadU64(mmioBase + INTEL_VTD_MMIO::CCMD_REG);
+            if (!(ccmd & (1ULL << 63))) {
+                LogVerbose(" done (%d polls)\n", i + 1);
+                return true;
+            }
+            Sleep(1);
         }
-        Sleep(1);
+        LogVerbose(" TIMEOUT (ICC stuck)\n");
+        return false;
+    } catch (const std::exception& e) {
+        LogVerbose(" FAILED (MMIO not accessible: %s)\n", e.what());
+        return false;
     }
-    LogVerbose(" TIMEOUT (ICC stuck)\n");
-    return false;
 }
 
 bool DMAReaper::InvalidateIotlbViaReg(uint64_t mmioBase) {
@@ -492,22 +608,27 @@ bool DMAReaper::InvalidateIotlbViaReg(uint64_t mmioBase) {
     LogVerbose("    [IOTLB] Register-based IOTLB invalidation (global) at MMIO+0x%X...",
                m_iotlbRegOffset);
 
-    // IVT=1 (bit 63), IIRG=001b (bits 62:60) = Global invalidation
-    // DR=1 (bit 7) = Drain Reads, DW=1 (bit 6) = Drain Writes
-    uint64_t iotlbVal = (1ULL << 63) | (1ULL << 60) | (1ULL << 7) | (1ULL << 6);
-    WriteU64(iotlbAddr, iotlbVal);
+    try {
+        // IVT=1 (bit 63), IIRG=001b (bits 62:60) = Global invalidation
+        // DR=1 (bit 7) = Drain Reads, DW=1 (bit 6) = Drain Writes
+        uint64_t iotlbVal = (1ULL << 63) | (1ULL << 60) | (1ULL << 7) | (1ULL << 6);
+        WriteU64(iotlbAddr, iotlbVal);
 
-    // Poll IVT bit (63) until it clears = invalidation complete
-    for (int i = 0; i < 1000; i++) {
-        uint64_t status = ReadU64(iotlbAddr);
-        if (!(status & (1ULL << 63))) {
-            LogVerbose(" done (%d polls)\n", i + 1);
-            return true;
+        // Poll IVT bit (63) until it clears = invalidation complete
+        for (int i = 0; i < 1000; i++) {
+            uint64_t status = ReadU64(iotlbAddr);
+            if (!(status & (1ULL << 63))) {
+                LogVerbose(" done (%d polls)\n", i + 1);
+                return true;
+            }
+            Sleep(1);
         }
-        Sleep(1);
+        LogVerbose(" TIMEOUT (IVT stuck)\n");
+        return false;
+    } catch (const std::exception& e) {
+        LogVerbose(" FAILED (MMIO not accessible: %s)\n", e.what());
+        return false;
     }
-    LogVerbose(" TIMEOUT (IVT stuck)\n");
-    return false;
 }
 
 bool DMAReaper::InvalidateViaQueuedInvalidation(uint64_t mmioBase) {
@@ -691,6 +812,8 @@ bool DMAReaper::AutoDetectDmaDevice(uint64_t mmioBase, AutoDetectResult* result)
         result->function = 0;
     }
 
+    try {
+
     //-------------------------------------------------------------------------
     // Step 0: Read IOMMU capabilities and check Translation Enable
     //-------------------------------------------------------------------------
@@ -715,12 +838,15 @@ bool DMAReaper::AutoDetectDmaDevice(uint64_t mmioBase, AutoDetectResult* result)
 
     // Get Root Table Base
     uint64_t rootTableBase = GetRootTableBase(mmioBase);
-    LogVerbose("[*] Root Table Base: 0x%016llX\n", rootTableBase);
-
     if (rootTableBase == 0) {
-        LogVerbose("[-] Root Table Base is zero - IOMMU may not be configured\n");
-        return false;
+        LogVerbose("[!] MMIO read failed, falling back to RAM scanner...\n");
+        rootTableBase = ScanForRootTable();
+        if (rootTableBase == 0) {
+            LogVerbose("[-] Root Table not found via MMIO or RAM scan\n");
+            return false;
+        }
     }
+    LogVerbose("[*] Root Table Base: 0x%016llX\n", rootTableBase);
 
     // Verify DMA is working
     const uint64_t TEST_ADDR = 0x1000;
@@ -824,6 +950,13 @@ bool DMAReaper::AutoDetectDmaDevice(uint64_t mmioBase, AutoDetectResult* result)
     LcSetOption(m_hLC, LC_OPT_FPGA_RETRY_ON_ERROR, prevRetry);
     LogVerbose("\n[-] DMA device not found after scanning all buses\n");
     return false;
+
+    } catch (const std::exception& e) {
+        LogVerbose("\n[!] FATAL: Unhandled exception in AutoDetect: %s\n", e.what());
+        LogVerbose("[!] This likely means IOMMU MMIO registers are not accessible via DMA.\n");
+        LogUI("[-] Error: IOMMU registers not accessible\n");
+        return false;
+    }
 }
 
 //-----------------------------------------------------------------------------
@@ -1032,6 +1165,8 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
 
     LogVerbose("[*] Target: Bus %02X, Dev %02X, Func %X (devfn=0x%02X)\n\n", bus, dev, func, devfn);
 
+    try {
+
     // Step 1: Read IOMMU capabilities (needed for invalidation and SAGAW check)
     LogVerbose("[*] Step 1: Reading IOMMU capabilities...\n");
     if (!m_capsRead) {
@@ -1061,9 +1196,13 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
     LogVerbose("[*] Step 2: Locating Root Table Base...\n");
     uint64_t rootTableBase = GetRootTableBase(mmioBase);
     if (rootTableBase == 0) {
-        LogUI("[-] Failed to locate root table\n");
-        LogVerbose("[-] Root Table Base is zero - IOMMU may not be configured\n");
-        return false;
+        LogVerbose("[!] MMIO read failed, falling back to RAM scanner...\n");
+        rootTableBase = ScanForRootTable();
+        if (rootTableBase == 0) {
+            LogUI("[-] Failed to locate root table\n");
+            LogVerbose("[-] Root Table not found via MMIO or RAM scan\n");
+            return false;
+        }
     }
     LogVerbose("[+] Root Table Base: 0x%016llX\n\n", rootTableBase);
 
@@ -1257,6 +1396,13 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
     }
 
     return verified;
+
+    } catch (const std::exception& e) {
+        LogVerbose("\n[!] FATAL: Unhandled exception in PreemptiveProtect: %s\n", e.what());
+        LogVerbose("[!] This likely means IOMMU MMIO registers are not accessible via DMA.\n");
+        LogUI("[-] Error: IOMMU registers not accessible\n");
+        return false;
+    }
 }
 
 //-----------------------------------------------------------------------------
@@ -1388,6 +1534,14 @@ bool DMAReaper::DiagnosticScan(uint64_t mmioBase, uint16_t targetDeviceId) {
 
     try {
         uint64_t rootTableBase = GetRootTableBase(mmioBase);
+        if (rootTableBase == 0) {
+            LogVerbose("[!] MMIO read failed, falling back to RAM scanner...\n");
+            rootTableBase = ScanForRootTable();
+            if (rootTableBase == 0) {
+                LogVerbose("[-] Root Table not found via MMIO or RAM scan\n");
+                return false;
+            }
+        }
         LogVerbose("    Root Table Base: 0x%016llX\n", rootTableBase);
 
         uint8_t bus = (targetDeviceId >> 8) & 0xFF;

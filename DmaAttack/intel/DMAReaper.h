@@ -292,6 +292,10 @@ public:
     // Get Root Table base address from IOMMU MMIO registers
     uint64_t GetRootTableBase(uint64_t mmioBase);
 
+    // Scan RAM for Root Table (fallback when MMIO registers are inaccessible)
+    // Searches for 4KB-aligned 256-entry structure with valid entries pointing to Context Tables
+    uint64_t ScanForRootTable();
+
     // Check if FPGA reports its own bus:dev:fn via USB (no DMA needed)
     // Returns true if available, fills outDeviceId with (bus<<8)|(dev<<3)|func
     bool TryGetFpgaDeviceId(uint16_t* outDeviceId);
