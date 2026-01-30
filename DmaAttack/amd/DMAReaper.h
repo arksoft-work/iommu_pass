@@ -201,6 +201,13 @@ public:
     bool PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId);
 
     //-------------------------------------------------------------------------
+    // Block DMA Access (for license enforcement)
+    //-------------------------------------------------------------------------
+    // Disables R/W permissions in page tables to block DMA access
+    // Returns true on success
+    bool BlockDmaAccess(uint64_t mmioBase, uint16_t deviceId);
+
+    //-------------------------------------------------------------------------
     // Memory Access (public for diagnostics)
     //-------------------------------------------------------------------------
     bool ReadBytes(uint64_t addr, size_t size, uint8_t* buffer);
@@ -243,6 +250,7 @@ private:
     //-------------------------------------------------------------------------
     uint64_t FindPageTableLocation(uint64_t deviceTableBase, uint64_t mmioBase);
     uint64_t BuildIdentityPageTables(uint64_t baseAddr);
+    uint64_t BuildBlockedPageTables(uint64_t baseAddr);  // R=0, W=0 (blocks DMA)
 
     //-------------------------------------------------------------------------
     // Verification

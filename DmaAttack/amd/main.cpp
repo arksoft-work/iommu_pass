@@ -14,6 +14,7 @@
 #include "DMAReaper.h"
 #include "FileEncryption.h"
 #include "resource.h"
+#include "../sprotect_license_sdk/SProtectLicense.h"
 #include <Windows.h>
 #include <shellapi.h>
 #include <CommCtrl.h>
@@ -64,6 +65,11 @@ constexpr DWORD AUTO_CLOSE_WARNING_MS = 10 * 1000;       // 10 seconds warning
 static const wchar_t* APP_VERSION = L"1.1.1";
 static const wchar_t* APP_TITLE = L"HDC - 副机 (AMD) v1.1.1";
 static const wchar_t* CLASS_NAME = L"DMAReaperClass";
+
+// SProtect License Server Configuration
+#define LICENSE_SERVER_IP   "47.242.117.187"
+#define LICENSE_SERVER_PORT 7896
+#define LICENSE_APP_NAME    "HDC_AMD"
 
 //-----------------------------------------------------------------------------
 // Globals
@@ -600,6 +606,47 @@ static void DetectWorkerThread() {
     }
 }
 
+//-----------------------------------------------------------------------------
+// Guard Service Configuration
+//-----------------------------------------------------------------------------
+
+struct GuardServiceConfig {
+    bool dmaBlocked;
+    uint64_t mmioBase;
+    uint16_t deviceId;
+    uint64_t ramSizeGB;
+};
+
+static void SaveGuardServiceConfig(uint64_t mmioBase, uint16_t deviceId, uint64_t ramSizeGB) {
+    // Save configuration for HDC Guard Service
+    // The service uses this to know how to block DMA if license expires
+    wchar_t configPath[MAX_PATH];
+    GetModuleFileNameW(nullptr, configPath, MAX_PATH);
+    wchar_t* lastSlash = wcsrchr(configPath, L'\\');
+    if (lastSlash) {
+        wcscpy(lastSlash + 1, L"guard_config.dat");
+    }
+
+    GuardServiceConfig config;
+    config.dmaBlocked = false;  // Not blocked yet (DMA is currently allowed)
+    config.mmioBase = mmioBase;
+    config.deviceId = deviceId;
+    config.ramSizeGB = ramSizeGB;
+
+    HANDLE hFile = CreateFileW(configPath, GENERIC_WRITE, 0,
+                               nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile != INVALID_HANDLE_VALUE) {
+        DWORD bytesWritten = 0;
+        WriteFile(hFile, &config, sizeof(config), &bytesWritten, nullptr);
+        CloseHandle(hFile);
+
+        wchar_t logMsg[512];
+        swprintf(logMsg, 512, L"[*] Guard service config saved: MMIO=0x%llX, DeviceID=0x%04X, RAM=%lluGB\r\n",
+                 mmioBase, deviceId, ramSizeGB);
+        LogToUI(logMsg);
+    }
+}
+
 static void StartWorkerThread() {
     {
         std::lock_guard<std::mutex> lock(g_logMutex);
@@ -663,6 +710,10 @@ static void StartWorkerThread() {
     if (success) {
         LogToFile("[+] SUCCESS: Protection applied\n");
         LogToUI(L"成功\r\n");
+
+        // Save configuration for Guard Service
+        SaveGuardServiceConfig(mmioBase, deviceId, g_deviceConfig.ramSizeGB);
+
         EncryptAndSaveLog();
         g_running = false;
         PostMessage(g_hWnd, WM_OPERATION_DONE, OP_START_SUCCESS, 0);
@@ -1409,6 +1460,94 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         0, 0, 0, 0, g_hWnd, (HMENU)IDC_EDIT_LOG, hInstance, nullptr
     );
     SendMessage(g_hEditLog, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+
+    // Check SProtect license and display remaining time
+    {
+        SProtectLicense license(LICENSE_SERVER_IP, LICENSE_SERVER_PORT, LICENSE_APP_NAME);
+        SPErrorCode err = SPCODE_NOERROR;
+
+        if (license.Initialize(10000, &err)) {  // 10 second timeout
+            int daysLeft = license.GetDaysRemaining();
+
+            if (daysLeft >= 0) {
+                // Get expiration time for detailed display
+                __int64 expiredTime = 0;
+                char expireStr[64] = {0};
+
+                if (license.GetExpiredTime(&expiredTime, &err)) {
+                    SProtectLicense::FormatTimestamp(expiredTime, expireStr, sizeof(expireStr));
+                }
+
+                // Display license information in log window
+                wchar_t licenseMsg[512];
+                if (daysLeft > 0) {
+                    swprintf(licenseMsg, 512,
+                        L"授权信息:\r\n"
+                        L"剩余时间: %d 天\r\n"
+                        L"到期日期: %S\r\n"
+                        L"\r\n请选择主机文件\r\n",
+                        daysLeft, expireStr[0] ? expireStr : "N/A");
+                } else if (daysLeft == 0) {
+                    swprintf(licenseMsg, 512,
+                        L"授权信息:\r\n"
+                        L"剩余时间: 今天到期\r\n"
+                        L"到期日期: %S\r\n"
+                        L"\r\n请选择主机文件\r\n",
+                        expireStr[0] ? expireStr : "N/A");
+                } else {
+                    wcscpy_s(licenseMsg, L"授权已过期!\r\n\r\n请联系管理员续费。\r\n");
+                }
+
+                SetWindowTextW(g_hEditLog, licenseMsg);
+
+                // Show warning if expiring soon (less than 7 days)
+                if (daysLeft >= 0 && daysLeft < 7) {
+                    wchar_t warnMsg[256];
+                    swprintf(warnMsg, 256,
+                        L"授权即将到期!\n\n剩余时间: %d 天\n\n请及时联系管理员续费。",
+                        daysLeft);
+                    MessageBoxW(g_hWnd, warnMsg, L"HDC - 副机", MB_OK | MB_ICONWARNING);
+                }
+
+                // Block usage if expired
+                if (daysLeft < 0) {
+                    MessageBoxW(g_hWnd,
+                        L"授权已过期!\n\n请联系管理员续费后再使用。",
+                        L"HDC - 副机",
+                        MB_OK | MB_ICONERROR);
+                    return 1;
+                }
+            } else {
+                // Failed to get days remaining
+                SetWindowTextW(g_hEditLog, L"授权状态: 未知\r\n\r\n请选择主机文件\r\n");
+            }
+        } else {
+            // Failed to connect to license server
+            char errorMsg[256] = {0};
+            SProtectLicense::GetErrorMessage(err, errorMsg, sizeof(errorMsg));
+
+            wchar_t wideErrorMsg[512];
+            MultiByteToWideChar(CP_UTF8, 0, errorMsg, -1, wideErrorMsg, 512);
+
+            wchar_t logMsg[1024];
+            swprintf(logMsg, 1024,
+                L"授权验证失败!\r\n"
+                L"错误: %s\r\n"
+                L"\r\n请检查:\r\n"
+                L"- 网络连接是否正常\r\n"
+                L"- 授权服务器是否可访问\r\n"
+                L"\r\n请选择主机文件\r\n",
+                wideErrorMsg);
+
+            SetWindowTextW(g_hEditLog, logMsg);
+
+            MessageBoxW(g_hWnd,
+                L"无法连接到授权服务器!\n\n请检查网络连接后重试。",
+                L"HDC - 副机",
+                MB_OK | MB_ICONERROR);
+            return 1;
+        }
+    }
 
     ShowWindow(g_hWnd, nCmdShow);
     UpdateWindow(g_hWnd);

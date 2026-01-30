@@ -1,0 +1,47 @@
+========================================
+SProtectLicense SDK - File List
+========================================
+
+Total: 13 files (901 KB)
+
+REQUIRED CLASS FILES (copy to your project):
+  ✓ SProtectLicense.h         (2.5 KB)  - Class header
+  ✓ SProtectLicense.cpp       (7.4 KB)  - Class implementation
+
+REQUIRED SDK HEADERS (copy to your project):
+  ✓ SProtectSDK.h             (2.4 KB)  - Basic SDK header
+  ✓ SPCloud64.h              (28.0 KB)  - Cloud API header (64-bit)
+  ✓ SPCloud.h                (0.1 KB)  - Cloud API header (32-bit)
+
+REQUIRED LIBRARIES (copy to your project):
+  ✓ SPCloud64_MD.lib         (177 KB)  - /MD runtime (Release)
+  ✓ SPCloud64_MDd.lib        (180 KB)  - /MDd runtime (Debug)
+  ✓ SPCloud64_MT.lib         (177 KB)  - /MT runtime (Static)
+  ✓ SPCloud64_MTd.lib        (180 KB)  - /MTd runtime (Static Debug)
+  ✓ SProtectSDK64.lib         (15 KB)  - SDK library
+  ✓ SProtectSDK64.dll        (104 KB)  - SDK DLL (must be with .exe at runtime)
+
+DOCUMENTATION & EXAMPLES (for reference):
+  ✓ INTEGRATION_GUIDE.txt     (7.7 KB)  - Complete integration guide
+  ✓ example.cpp               (6.0 KB)  - Usage examples
+
+========================================
+Quick Start
+========================================
+
+1. Copy ALL files to your Visual Studio project folder
+
+2. In Visual Studio, add to your project:
+   - SProtectLicense.h
+   - SProtectLicense.cpp
+
+3. In your code:
+   #include "SProtectLicense.h"
+
+4. Use the class (see example.cpp)
+
+5. Build and encrypt your exe with SProtect64.exe
+
+See INTEGRATION_GUIDE.txt for detailed instructions!
+
+========================================

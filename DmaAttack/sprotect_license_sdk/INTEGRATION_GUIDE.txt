@@ -1,0 +1,240 @@
+========================================
+SProtectLicense SDK - Integration Guide
+========================================
+
+This folder contains everything you need to add SProtect license checking
+to your Visual Studio C++ project.
+
+========================================
+Files Included
+========================================
+
+CLASS FILES (Your Integration Code):
+  SProtectLicense.h     - License manager class header
+  SProtectLicense.cpp   - License manager class implementation
+
+SDK HEADERS:
+  SProtectSDK.h         - SProtect basic SDK header
+  SPCloud64.h           - Cloud computing API (64-bit)
+  SPCloud.h             - Cloud computing API (32-bit)
+
+LIBRARIES:
+  SPCloud64_MD.lib      - For /MD runtime (Release)
+  SPCloud64_MDd.lib     - For /MDd runtime (Debug)
+  SPCloud64_MT.lib      - For /MT runtime (Static Release)
+  SPCloud64_MTd.lib     - For /MTd runtime (Static Debug)
+  SProtectSDK64.lib     - Basic SProtect SDK library
+  SProtectSDK64.dll     - Basic SProtect SDK DLL
+
+========================================
+Integration Steps
+========================================
+
+1. COPY FILES TO YOUR PROJECT:
+   - Copy all files from this folder to your project directory
+   - Recommended: Create a "SProtect" or "License" subfolder
+
+2. ADD TO VISUAL STUDIO PROJECT:
+   - Right-click your project → Add → Existing Item
+   - Add: SProtectLicense.h and SProtectLicense.cpp
+   - Headers will be auto-included via #pragma comment(lib)
+
+3. UPDATE YOUR CODE:
+
+   a) Include the header:
+      #include "SProtectLicense.h"
+
+   b) Configure server settings (update these values):
+      const char* SERVER_IP = "47.242.117.187";
+      const int SERVER_PORT = 7896;
+      const char* APP_NAME = "YourAppName";
+
+   c) Use the class:
+      // Create license manager
+      SProtectLicense license(SERVER_IP, SERVER_PORT, APP_NAME);
+
+      // Initialize connection
+      SPErrorCode err;
+      if (!license.Initialize(30000, &err)) {
+          // Handle connection error
+          char errorMsg[256];
+          SProtectLicense::GetErrorMessage(err, errorMsg, sizeof(errorMsg));
+          printf("License error: %s\n", errorMsg);
+          return 1;
+      }
+
+      // Check license expiration
+      int daysLeft = license.GetDaysRemaining();
+      if (daysLeft < 0) {
+          printf("License expired!\n");
+          return 1;
+      }
+
+      if (daysLeft < 7) {
+          printf("Warning: License expires in %d days\n", daysLeft);
+      }
+
+      // Get other license info
+      char cardKey[42];
+      license.GetCardKey(cardKey, sizeof(cardKey), &err);
+      printf("Card Key: %s\n", cardKey);
+
+      // Auto-cleanup when license goes out of scope
+
+4. BUILD SETTINGS (if libraries don't auto-link):
+
+   In Visual Studio:
+   - Project Properties → Linker → Input → Additional Dependencies
+   - Add: Advapi32.lib;User32.lib;Ole32.lib;OleAut32.lib;Ws2_32.lib
+
+   Or in your code before including SProtectLicense.h:
+   #pragma comment(lib, "Advapi32.lib")
+   #pragma comment(lib, "User32.lib")
+   #pragma comment(lib, "Ole32.lib")
+   #pragma comment(lib, "OleAut32.lib")
+   #pragma comment(lib, "Ws2_32.lib")
+
+5. RUNTIME REQUIREMENTS:
+   - Ensure SProtectSDK64.dll is in the same directory as your .exe
+   - Your exe must be encrypted with SProtect64.exe
+   - Enable network authentication in SProtect encryption settings
+   - Enable built-in login UI (卡密模式 or 账号密码模式)
+   - Match SERVER_IP and SERVER_PORT in code with SPServer settings
+
+========================================
+Available Methods
+========================================
+
+CONNECTION:
+  Initialize(timeout, &err)     - Connect to cloud server
+  Cleanup()                     - Disconnect and cleanup
+  IsInitialized()               - Check if connected
+
+LOGIN INFO:
+  GetCardKey(buffer, size, &err)
+  GetUsername(buffer, size, &err)
+  GetIPAddress(buffer, size, &err)
+  GetClientID(&clientID, &err)
+
+LICENSE INFO:
+  GetCardType(buffer, size, &err)
+  GetAgent(buffer, size, &err)
+  GetRemarks(buffer, size, &err)
+
+TIME INFO:
+  GetCreatedTime(&timestamp, &err)
+  GetActivatedTime(&timestamp, &err)
+  GetLastLoginTime(&timestamp, &err)
+  GetExpiredTime(&timestamp, &err)
+  GetDaysRemaining()            - Returns days left (negative if expired)
+
+USAGE INFO:
+  GetPoints(&points, &err)
+  GetMaxOpen(&maxOpen, &err)
+  GetOnlineCount(&count, &err)
+  GetBindStatus(&status, &err)
+  GetBindTime(&time, &err)
+
+MACHINE INFO:
+  GetMachineCode(buffer, size)
+
+UTILITY:
+  FormatTimestamp(timestamp, buffer, size)  - Convert timestamp to string
+  GetErrorMessage(err, buffer, size)        - Get error description
+
+========================================
+Example Usage Scenarios
+========================================
+
+1. CHECK LICENSE EXPIRATION ON STARTUP:
+   SProtectLicense license(SERVER_IP, SERVER_PORT, APP_NAME);
+   SPErrorCode err;
+
+   if (license.Initialize(30000, &err)) {
+       int days = license.GetDaysRemaining();
+       if (days < 0) {
+           MessageBox(NULL, "License expired!", "Error", MB_OK);
+           return 1;
+       }
+   }
+
+2. DISPLAY LICENSE INFO DIALOG:
+   char cardKey[42], timeStr[64];
+   __int64 expireTime;
+
+   license.GetCardKey(cardKey, sizeof(cardKey), &err);
+   license.GetExpiredTime(&expireTime, &err);
+   SProtectLicense::FormatTimestamp(expireTime, timeStr, sizeof(timeStr));
+
+   sprintf(msg, "Card: %s\nExpires: %s\nDays Left: %d",
+           cardKey, timeStr, license.GetDaysRemaining());
+   MessageBox(NULL, msg, "License Info", MB_OK);
+
+3. FEATURE RESTRICTION BASED ON POINTS:
+   __int64 points;
+   if (license.GetPoints(&points, &err)) {
+       if (points < 100) {
+           MessageBox(NULL, "Insufficient points for this feature", "Error", MB_OK);
+           return;
+       }
+   }
+
+========================================
+Important Notes
+========================================
+
+1. AUTHENTICATION FLOW:
+   - SProtect's built-in UI handles user login
+   - Your code connects to the authenticated session via machine code binding
+   - No need to pass credentials in your code
+
+2. SERVER CONFIGURATION:
+   - SERVER_IP and SERVER_PORT must match your SPServer.exe settings
+   - Generate cloud libraries from SPServer (独立软件管理 page)
+
+3. ENCRYPTION REQUIRED:
+   - Your exe MUST be encrypted with SProtect64.exe
+   - Enable network authentication in encryption settings
+   - Configure same server IP/port in SProtect encryption settings
+
+4. ERROR HANDLING:
+   - Always check Initialize() return value
+   - Use GetErrorMessage() to get human-readable error descriptions
+   - Common errors: wrong server IP/port, SPServer not running, login failed
+
+5. RESOURCE MANAGEMENT:
+   - Destructor automatically calls Cleanup()
+   - Safe to call Cleanup() multiple times
+   - License object manages all resources via RAII
+
+========================================
+Troubleshooting
+========================================
+
+"NOT protected by SProtect":
+  → Encrypt your exe with SProtect64.exe first
+
+"Connection failed":
+  → Check SERVER_IP and SERVER_PORT match SPServer
+  → Ensure SPServer.exe is running
+  → Verify built-in login succeeded
+
+"Cloud init failed":
+  → Verify cloud libraries match your runtime (/MD, /MT, etc.)
+  → Check SProtectSDK64.dll is present
+
+Build errors:
+  → Ensure all .lib files are in project directory
+  → Add Windows system libraries (Advapi32.lib, User32.lib, etc.)
+
+========================================
+Support
+========================================
+
+This SDK was created from SProtect v163 backup.
+
+For SProtect documentation:
+  - See sp_加密端/云计算开发资料/
+  - See sp_服务端/ for server setup
+
+========================================

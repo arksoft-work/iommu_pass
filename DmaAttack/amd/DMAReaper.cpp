@@ -1289,6 +1289,186 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
 }
 
 //=============================================================================
+// Block DMA Access (for license enforcement)
+//=============================================================================
+
+bool DMAReaper::BlockDmaAccess(uint64_t mmioBase, uint16_t deviceId) {
+    Log(LogLevel::Verbose, "[*] Blocking DMA access for device 0x%04X...\n", deviceId);
+
+    //-------------------------------------------------------------------------
+    // Step 1: Get Device Table Base
+    //-------------------------------------------------------------------------
+    uint64_t deviceTableBase = GetDeviceTableBase(mmioBase);
+    if (deviceTableBase == 0) {
+        Log(LogLevel::Verbose, "[-] Failed to locate Device Table\n");
+        return false;
+    }
+
+    //-------------------------------------------------------------------------
+    // Step 2: Find page table location
+    //-------------------------------------------------------------------------
+    uint64_t tableMemory = FindPageTableLocation(deviceTableBase, mmioBase);
+    if (tableMemory == 0) {
+        Log(LogLevel::Verbose, "[-] Failed to find page table location\n");
+        return false;
+    }
+
+    //-------------------------------------------------------------------------
+    // Step 3: Build blocked page tables (R=0, W=0)
+    //-------------------------------------------------------------------------
+    Log(LogLevel::Verbose, "[*] Building blocked page tables (R=0, W=0)...\n");
+    uint64_t pageTableRoot = BuildBlockedPageTables(tableMemory);
+    if (pageTableRoot == 0) {
+        Log(LogLevel::Verbose, "[-] Failed to build blocked page tables\n");
+        return false;
+    }
+
+    //-------------------------------------------------------------------------
+    // Step 4: Read current DTE
+    //-------------------------------------------------------------------------
+    AMD_DEVICE_TABLE_ENTRY currentDte;
+    if (!ReadDeviceTableEntry(deviceTableBase, deviceId, currentDte)) {
+        Log(LogLevel::Verbose, "[-] Failed to read current DTE\n");
+        return false;
+    }
+
+    //-------------------------------------------------------------------------
+    // Step 5: Create new DTE with blocked page tables
+    //-------------------------------------------------------------------------
+    AMD_DEVICE_TABLE_ENTRY newDte;
+
+    // Important: Clear IW and IR bits to block I/O access
+    // Set page table root to blocked tables, keep Mode=4 (4-level paging)
+    newDte.qword0 = (pageTableRoot & ADDR_MASK_4K) |     // Blocked page table root
+                    DTE_MODE_4LEVEL |                    // 4-level paging (Mode=4)
+                    DTE_TV | DTE_V;                      // Translation valid, Entry valid
+                    // Note: IW and IR bits NOT set = no I/O read/write permission
+
+    // Preserve qword1 (Domain ID, IOTLB settings)
+    newDte.qword1 = currentDte.qword1;
+    newDte.qword2 = currentDte.qword2;  // Preserve interrupt remapping
+    newDte.qword3 = 0;
+
+    Log(LogLevel::Verbose, "    Blocked DTE qword0: 0x%016llX (no IW/IR bits)\n", newDte.qword0);
+
+    //-------------------------------------------------------------------------
+    // Step 6: Write DTE
+    //-------------------------------------------------------------------------
+    if (!WriteDeviceTableEntry(deviceTableBase, deviceId, newDte)) {
+        Log(LogLevel::Verbose, "[-] Failed to write DTE\n");
+        return false;
+    }
+
+    Sleep(10);
+
+    // Verify write
+    AMD_DEVICE_TABLE_ENTRY readBackDte;
+    if (!ReadDeviceTableEntry(deviceTableBase, deviceId, readBackDte)) {
+        Log(LogLevel::Verbose, "[-] Failed to read back DTE\n");
+        return false;
+    }
+
+    if (readBackDte.qword0 != newDte.qword0) {
+        Log(LogLevel::Verbose, "[-] DTE verification failed!\n");
+        return false;
+    }
+
+    //-------------------------------------------------------------------------
+    // Step 7: Invalidate caches
+    //-------------------------------------------------------------------------
+    Log(LogLevel::Verbose, "[*] Invalidating caches...\n");
+    InvalidateDeviceTableEntry(mmioBase, deviceId);
+
+    uint16_t domainId = (uint16_t)(newDte.qword1 & 0xFFFF);
+    if (domainId != 0) {
+        InvalidateIotlbPages(mmioBase, domainId);
+    }
+
+    Sleep(50);
+
+    Log(LogLevel::Verbose, "[+] DMA access successfully blocked!\n");
+    return true;
+}
+
+//=============================================================================
+// Build Blocked Page Tables (R=0, W=0)
+//=============================================================================
+
+uint64_t DMAReaper::BuildBlockedPageTables(uint64_t baseAddr) {
+    int numGbToMap = (int)m_config.ramSizeGB;
+    if (numGbToMap <= 0) {
+        Log(LogLevel::Verbose, "[-] ERROR: RAM size not specified in config!\n");
+        return 0;
+    }
+    if (numGbToMap > 512) numGbToMap = 512;
+
+    Log(LogLevel::Verbose, "[*] Building blocked page tables at 0x%016llX\n", baseAddr);
+    Log(LogLevel::Verbose, "    Target RAM size: %d GB\n", numGbToMap);
+
+    const uint64_t PAGE_SIZE_4K = 0x1000;
+    const uint64_t PAGE_SIZE_2M = 0x200000;
+
+    uint64_t pml4Addr = baseAddr;
+    uint64_t pdptAddr = baseAddr + PAGE_SIZE_4K;
+    uint64_t pdBaseAddr = baseAddr + (2 * PAGE_SIZE_4K);
+
+    //-------------------------------------------------------------------------
+    // Build PML4 - Present but no R/W
+    //-------------------------------------------------------------------------
+    uint8_t pml4[0x1000] = {0};
+    uint64_t* pml4Entries = (uint64_t*)pml4;
+
+    // PML4[0]: points to PDPT, NextLevel=3, Present only (no R/W)
+    pml4Entries[0] = (pdptAddr & ADDR_MASK_4K) | NEXT_LEVEL_PDPT | IOMMU_PR;
+
+    if (!WriteBytes(pml4Addr, 0x1000, pml4)) {
+        Log(LogLevel::Verbose, "[-] Failed to write PML4\n");
+        return 0;
+    }
+
+    //-------------------------------------------------------------------------
+    // Build PDPT - Present but no R/W
+    //-------------------------------------------------------------------------
+    uint8_t pdpt[0x1000] = {0};
+    uint64_t* pdptEntries = (uint64_t*)pdpt;
+
+    for (int i = 0; i < numGbToMap; i++) {
+        uint64_t pdAddr = pdBaseAddr + (i * PAGE_SIZE_4K);
+        // PDPT[i]: points to PD[i], NextLevel=2, Present only (no R/W)
+        pdptEntries[i] = (pdAddr & ADDR_MASK_4K) | NEXT_LEVEL_PD | IOMMU_PR;
+    }
+
+    if (!WriteBytes(pdptAddr, 0x1000, pdpt)) {
+        Log(LogLevel::Verbose, "[-] Failed to write PDPT\n");
+        return 0;
+    }
+
+    //-------------------------------------------------------------------------
+    // Build PD tables - 2MB pages with NO R/W permissions
+    //-------------------------------------------------------------------------
+    for (int pdIndex = 0; pdIndex < numGbToMap; pdIndex++) {
+        uint8_t pd[0x1000] = {0};
+        uint64_t* pdEntries = (uint64_t*)pd;
+
+        for (int i = 0; i < 512; i++) {
+            uint64_t physAddr = ((uint64_t)pdIndex * 512 + i) * PAGE_SIZE_2M;
+            // PD entry: 2MB leaf page, Present only, NO R/W = BLOCKED
+            pdEntries[i] = (physAddr & ADDR_MASK_2M) | IOMMU_LARGE_PAGE | IOMMU_PR;
+        }
+
+        if (!WriteBytes(pdBaseAddr + (pdIndex * PAGE_SIZE_4K), 0x1000, pd)) {
+            Log(LogLevel::Verbose, "[-] Failed to write PD[%d]\n", pdIndex);
+            return 0;
+        }
+    }
+
+    Log(LogLevel::Verbose, "[+] Blocked page tables built successfully\n");
+    Log(LogLevel::Verbose, "    All entries: Present=1, Read=0, Write=0\n");
+
+    return pml4Addr;
+}
+
+//=============================================================================
 // FPGA Device ID Query (USB-only, no DMA)
 //=============================================================================
 
