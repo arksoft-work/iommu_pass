@@ -851,6 +851,27 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     InitCommonControlsEx(&icc);
 
     const wchar_t* className = L"MainPcInfoUI.MainWindow";
+
+    // Kill any existing instance of the software
+    HWND existingWindow = FindWindowW(className, nullptr);
+    if (existingWindow) {
+        // Get process ID of the existing window
+        DWORD processId = 0;
+        GetWindowThreadProcessId(existingWindow, &processId);
+
+        if (processId != 0) {
+            // Open process and terminate it
+            HANDLE hProcess = OpenProcess(PROCESS_TERMINATE, FALSE, processId);
+            if (hProcess) {
+                TerminateProcess(hProcess, 0);
+                CloseHandle(hProcess);
+
+                // Wait a bit for the process to terminate
+                Sleep(500);
+            }
+        }
+    }
+
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = WndProc;
