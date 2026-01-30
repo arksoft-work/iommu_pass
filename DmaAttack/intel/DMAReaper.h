@@ -183,36 +183,46 @@ namespace INTEL_VTD_ECAP {
 // Intel VT-d Table Entry Structures
 //=============================================================================
 
+// Address mask for pointer fields: bits [63:12] (4KB aligned)
+// Note: Previously used 0x000FFFFFFFFFF000 which truncated to 52-bit
+constexpr uint64_t VTD_ADDR_MASK = 0xFFFFFFFFFFFFF000ULL;
+
 // Intel VT-d Root Table Entry (128 bits / 16 bytes)
+// Spec: Root-Entry lo bits: P(0), Reserved(11:1), LCTP(63:12)
 struct INTEL_ROOT_TABLE_ENTRY {
-    uint64_t lo;  // Lower 64 bits - Context Table Pointer
+    uint64_t lo;  // Lower 64 bits - P + Context Table Pointer (LCTP)
     uint64_t hi;  // Upper 64 bits - Reserved
 
     bool IsPresent() const { return (lo & 0x1) != 0; }
-    uint64_t GetContextTablePtr() const { return lo & 0x000FFFFFFFFFF000ULL; }
+    uint64_t GetContextTablePtr() const { return lo & VTD_ADDR_MASK; }
 };
 
 // Intel VT-d Context Table Entry (128 bits / 16 bytes)
+// Spec: lo bits: P(0), FPD(1), TT(3:2), Reserved(11:4), SLPTPTR(63:12)
+// Spec: hi bits: AW(2:0), Reserved(7:3), DID(23:8), Reserved(63:24)
 struct INTEL_CONTEXT_TABLE_ENTRY {
     uint64_t lo;  // Lower 64 bits
     uint64_t hi;  // Upper 64 bits
 
     bool IsPresent() const { return (lo & 0x1) != 0; }
     int GetTranslationType() const { return (lo >> 2) & 0x3; }
-    uint64_t GetPageTablePtr() const { return lo & 0x000FFFFFFFFFF000ULL; }
+    uint64_t GetPageTablePtr() const { return lo & VTD_ADDR_MASK; }
     int GetAddressWidth() const { return (hi >> 0) & 0x7; }
     uint16_t GetDomainId() const { return (hi >> 8) & 0xFFFF; }
 };
 
-// Intel VT-d Page Table Entry (64 bits)
+// Intel VT-d Second-Stage Page Table Entry (64 bits)
+// Spec: For SS-PTE/PDE/PDPE, bit0=R(Read), bit1=W(Write), bit7=PS(PageSize for PDE/PDPE)
+// Note: There is NO separate "Present" bit - validity requires (R||W) != 0
 struct INTEL_PAGE_TABLE_ENTRY {
     uint64_t value;
 
-    bool IsPresent() const { return (value & 0x1) != 0; }
+    // Validity: entry is valid only if at least R or W is set
+    bool IsValid() const { return (value & 0x3) != 0; }
     bool IsReadable() const { return (value & 0x1) != 0; }
     bool IsWritable() const { return (value & 0x2) != 0; }
-    bool IsSuperPage() const { return (value & 0x80) != 0; }
-    uint64_t GetAddress() const { return value & 0x000FFFFFFFFFF000ULL; }
+    bool IsSuperPage() const { return (value & 0x80) != 0; }  // PS bit, only for PDE/PDPE
+    uint64_t GetAddress() const { return value & VTD_ADDR_MASK; }
 };
 
 //=============================================================================

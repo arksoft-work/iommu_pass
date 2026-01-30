@@ -1294,7 +1294,7 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
 
     ctePtr->lo = 0x1 |                                    // Present
                  (1ULL << 2) |                            // Translation Type = 1
-                 (pageTableRoot & 0x000FFFFFFFFFF000ULL); // Page Table Pointer
+                 (pageTableRoot & VTD_ADDR_MASK);         // Page Table Pointer (SLPTPTR)
     ctePtr->hi = 0x2 |                                    // AGAW = 2 (48-bit)
                  (1ULL << 8);                             // Domain ID = 1
 
@@ -1310,7 +1310,7 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
 
     LogVerbose("[*] Step 8: Writing new Root Table Entry...\n");
     INTEL_ROOT_TABLE_ENTRY newRte;
-    newRte.lo = 0x1 | (newContextTableBase & 0x000FFFFFFFFFF000ULL);
+    newRte.lo = 0x1 | (newContextTableBase & VTD_ADDR_MASK);
     newRte.hi = 0;
 
     LogVerbose("    RTE.lo = 0x%016llX (Present, CTP=0x%016llX)\n",
@@ -1417,7 +1417,7 @@ bool DMAReaper::VerifyPageTables(uint64_t pageTableRoot, int numGbToMap) {
         return false;
     }
 
-    uint64_t pdptAddr = pml4Entries[0] & 0x000FFFFFFFFFF000ULL;
+    uint64_t pdptAddr = pml4Entries[0] & VTD_ADDR_MASK;
 
     // Read PDPT
     uint8_t pdpt[0x1000];
@@ -1534,7 +1534,7 @@ bool DMAReaper::AnalyzePageTableRanges(uint64_t pageTableRoot, int level) {
         return true;
     }
 
-    uint64_t pdptAddr = pml4Entries[0] & 0x000FFFFFFFFFF000ULL;
+    uint64_t pdptAddr = pml4Entries[0] & VTD_ADDR_MASK;
     uint8_t pdptData[0x1000];
     if (!ReadBytes(pdptAddr, 0x1000, pdptData)) {
         LogVerbose("  [-] Failed to read PDPT\n");
