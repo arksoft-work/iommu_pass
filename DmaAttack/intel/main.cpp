@@ -44,6 +44,14 @@
 #define WM_OPERATION_DONE   (WM_USER + 2)
 #define WM_DIAG_PROGRESS    (WM_USER + 3)  // Diagnosis progress update
 
+// Auto-close timer IDs
+#define IDT_AUTO_CLOSE_CHECK  3001  // Check elapsed time every second
+#define IDT_AUTO_CLOSE_FINAL  3002  // Final 10-second countdown
+
+// Auto-close settings (in milliseconds)
+constexpr DWORD AUTO_CLOSE_TIMEOUT_MS = 10 * 60 * 1000;  // 10 minutes
+constexpr DWORD AUTO_CLOSE_WARNING_MS = 10 * 1000;       // 10 seconds warning
+
 // Operation result types
 #define OP_DETECT_SUCCESS   1
 #define OP_DETECT_FAILED    2
@@ -53,8 +61,8 @@
 #define OP_DIAGNOSE_FAILED  6
 #define OP_DIAGNOSE_CANCELLED 7
 
-static const wchar_t* APP_VERSION = L"1.1.0";
-static const wchar_t* APP_TITLE = L"HDC - 副机 (Intel) v1.1.0";
+static const wchar_t* APP_VERSION = L"1.1.1";
+static const wchar_t* APP_TITLE = L"HDC - 副机 (Intel) v1.1.1";
 static const wchar_t* CLASS_NAME = L"DMAReaperClass";
 
 //-----------------------------------------------------------------------------
@@ -87,6 +95,10 @@ static bool g_detectCancelled = false;
 
 // Auto-detect result (stored for saving to device.info)
 static DMAReaper::AutoDetectResult g_detectResult;
+
+// Auto-close timer
+static DWORD g_startTime = 0;
+static bool g_autoCloseWarningShown = false;
 
 //-----------------------------------------------------------------------------
 // Device Config
@@ -1285,7 +1297,30 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
     }
 
+    case WM_TIMER:
+        if (wParam == IDT_AUTO_CLOSE_CHECK) {
+            DWORD elapsed = GetTickCount() - g_startTime;
+            if (elapsed >= AUTO_CLOSE_TIMEOUT_MS && !g_autoCloseWarningShown) {
+                g_autoCloseWarningShown = true;
+                KillTimer(hWnd, IDT_AUTO_CLOSE_CHECK);
+
+                // Show warning in log
+                AppendLog(L"\r\n[!] 软件运行时间已超过10分钟\r\n");
+                AppendLog(L"[!] 软件将在10秒后自动关闭...\r\n");
+
+                // Start final countdown timer
+                SetTimer(hWnd, IDT_AUTO_CLOSE_FINAL, AUTO_CLOSE_WARNING_MS, nullptr);
+            }
+        }
+        else if (wParam == IDT_AUTO_CLOSE_FINAL) {
+            KillTimer(hWnd, IDT_AUTO_CLOSE_FINAL);
+            DestroyWindow(hWnd);
+        }
+        return 0;
+
     case WM_DESTROY:
+        KillTimer(hWnd, IDT_AUTO_CLOSE_CHECK);
+        KillTimer(hWnd, IDT_AUTO_CLOSE_FINAL);
         if (g_hFont) DeleteObject(g_hFont);
         PostQuitMessage(0);
         return 0;
@@ -1384,6 +1419,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     RECT rc;
     GetClientRect(g_hWnd, &rc);
     SendMessage(g_hWnd, WM_SIZE, 0, MAKELPARAM(rc.right, rc.bottom));
+
+    // Start auto-close timer (check every second)
+    g_startTime = GetTickCount();
+    SetTimer(g_hWnd, IDT_AUTO_CLOSE_CHECK, 1000, nullptr);
 
     MSG msg;
     while (GetMessage(&msg, nullptr, 0, 0)) {
