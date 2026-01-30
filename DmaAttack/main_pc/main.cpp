@@ -4,6 +4,7 @@
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <setupapi.h>
 #include <devguid.h>
 #include <cfgmgr32.h>
@@ -828,6 +829,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             return 0;
         }
+        case WM_CLOSE:
+            // Hide window instead of closing when user clicks X
+            ShowWindow(hwnd, SW_HIDE);
+            return 0;
         case WM_DESTROY:
             PostQuitMessage(0);
             return 0;
@@ -838,8 +843,138 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
 } // namespace
 
-int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
+//-----------------------------------------------------------------------------
+// Administrator Privilege Check
+//-----------------------------------------------------------------------------
+
+static bool IsRunningAsAdmin() {
+    BOOL isAdmin = FALSE;
+    PSID adminGroup = nullptr;
+    SID_IDENTIFIER_AUTHORITY ntAuthority = SECURITY_NT_AUTHORITY;
+
+    if (AllocateAndInitializeSid(&ntAuthority, 2, SECURITY_BUILTIN_DOMAIN_RID,
+                                  DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &adminGroup)) {
+        CheckTokenMembership(nullptr, adminGroup, &isAdmin);
+        FreeSid(adminGroup);
+    }
+
+    return isAdmin != FALSE;
+}
+
+//-----------------------------------------------------------------------------
+// Auto-Start Installation (AppData + Scheduled Task)
+//-----------------------------------------------------------------------------
+
+static bool IsAlreadyInstalled() {
+    // Check if scheduled task exists
+    wchar_t checkCmd[512];
+    swprintf(checkCmd, 512, L"schtasks /Query /TN \"HDC_MainPC\" >nul 2>&1");
+
+    int result = _wsystem(checkCmd);
+    return (result == 0);  // Task exists if return code is 0
+}
+
+static bool InstallToAppData() {
+    // Get AppData path
+    wchar_t appDataPath[MAX_PATH];
+    if (SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appDataPath) != S_OK) {
+        return false;
+    }
+
+    // Create HDC directory in AppData
+    wcscat_s(appDataPath, L"\\HDC");
+    CreateDirectoryW(appDataPath, nullptr);  // Ignore error if already exists
+
+    // Get current executable path
+    wchar_t currentPath[MAX_PATH];
+    GetModuleFileNameW(nullptr, currentPath, MAX_PATH);
+
+    // Build destination path
+    wchar_t destPath[MAX_PATH];
+    swprintf(destPath, MAX_PATH, L"%s\\MainPC.exe", appDataPath);
+
+    // Copy executable to AppData
+    if (!CopyFileW(currentPath, destPath, FALSE)) {
+        // If copy fails, might already exist - that's ok
+        DWORD err = GetLastError();
+        if (err != ERROR_FILE_EXISTS && err != ERROR_ALREADY_EXISTS) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static bool CreateScheduledTask() {
+    // Get AppData path for the installed executable
+    wchar_t appDataPath[MAX_PATH];
+    if (SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appDataPath) != S_OK) {
+        return false;
+    }
+
+    wchar_t exePath[MAX_PATH];
+    swprintf(exePath, MAX_PATH, L"%s\\HDC\\MainPC.exe", appDataPath);
+
+    // Create scheduled task using schtasks.exe
+    // Task runs every 1 hour with --hide flag
+    wchar_t cmd[1024];
+    swprintf(cmd, 1024,
+        L"schtasks /Create /F /SC HOURLY /TN \"HDC_MainPC\" /TR \"\\\"%s\\\" --hide\" "
+        L"/RL HIGHEST /IT",
+        exePath);
+
+    int result = _wsystem(cmd);
+    return (result == 0);
+}
+
+static void PerformAutoInstall() {
+    // Only install if not already installed
+    if (IsAlreadyInstalled()) {
+        return;  // Already installed, skip
+    }
+
+    // Install to AppData
+    if (!InstallToAppData()) {
+        MessageBoxW(nullptr,
+            L"此程序需要管理员权限运行。\n\n"
+            L"请右键点击程序，选择【以管理员身份运行】。",
+            L"HDC - 需要管理员权限",
+            MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    // Create scheduled task
+    if (!CreateScheduledTask()) {
+        MessageBoxW(nullptr,
+            L"此程序需要管理员权限运行。\n\n"
+            L"请右键点击程序，选择【以管理员身份运行】。",
+            L"HDC - 需要管理员权限",
+            MB_OK | MB_ICONERROR);
+        return;
+    }
+}
+
+int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int nCmdShow) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    // Parse command line arguments
+    bool hideOnStart = false;
+    if (pCmdLine && wcsstr(pCmdLine, L"--hide")) {
+        hideOnStart = true;
+    }
+
+    // Check administrator privileges when running without --hide
+    if (!hideOnStart && !IsRunningAsAdmin()) {
+        MessageBoxW(nullptr,
+            L"此程序需要管理员权限运行。\n\n"
+            L"请右键点击程序，选择【以管理员身份运行】。",
+            L"HDC - 需要管理员权限",
+            MB_OK | MB_ICONERROR);
+        return 1;
+    }
+
+    // Perform auto-install on first run (AppData + Scheduled Task)
+    PerformAutoInstall();
 
     INITCOMMONCONTROLSEX icc{};
     icc.dwSize = sizeof(icc);
@@ -847,6 +982,27 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     InitCommonControlsEx(&icc);
 
     const wchar_t* className = L"MainPcInfoUI.MainWindow";
+
+    // Kill any existing instance of the software
+    HWND existingWindow = FindWindowW(className, nullptr);
+    if (existingWindow) {
+        // Get process ID of the existing window
+        DWORD processId = 0;
+        GetWindowThreadProcessId(existingWindow, &processId);
+
+        if (processId != 0) {
+            // Open process and terminate it
+            HANDLE hProcess = OpenProcess(PROCESS_TERMINATE, FALSE, processId);
+            if (hProcess) {
+                TerminateProcess(hProcess, 0);
+                CloseHandle(hProcess);
+
+                // Wait a bit for the process to terminate
+                Sleep(500);
+            }
+        }
+    }
+
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = WndProc;
@@ -872,7 +1028,12 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
 
     if (!hwnd) return 1;
 
-    ShowWindow(hwnd, nCmdShow);
+    // Show or hide window based on command line argument
+    if (hideOnStart) {
+        ShowWindow(hwnd, SW_HIDE);
+    } else {
+        ShowWindow(hwnd, nCmdShow);
+    }
     UpdateWindow(hwnd);
 
     MSG msg{};
