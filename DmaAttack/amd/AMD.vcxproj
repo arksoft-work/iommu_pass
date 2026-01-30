@@ -96,12 +96,14 @@
     <ClCompile Include="DMAReaper.cpp" />
     <ClCompile Include="FileEncryption.cpp" />
     <ClCompile Include="main.cpp" />
+    <ClCompile Include="..\sprotect_license_sdk\SProtectLicense.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="DMAReaper.h" />
     <ClInclude Include="FileEncryption.h" />
     <ClInclude Include="include\leechcore.h" />
     <ClInclude Include="resource.h" />
+    <ClInclude Include="..\sprotect_license_sdk\SProtectLicense.h" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="AMD.rc" />

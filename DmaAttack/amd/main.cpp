@@ -11,16 +11,23 @@
 
 #pragma execution_character_set("utf-8")
 
+// IMPORTANT: winsock2.h must be included before Windows.h to avoid conflicts
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <Windows.h>
+
 #include "DMAReaper.h"
 #include "FileEncryption.h"
 #include "resource.h"
-#include <Windows.h>
+#include "../sprotect_license_sdk/SProtectLicense.h"
 #include <shellapi.h>
 #include <CommCtrl.h>
 #include <commdlg.h>
 #include <shlobj.h>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -29,6 +36,7 @@
 #include <mutex>
 
 #pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "ws2_32.lib")
 
 //-----------------------------------------------------------------------------
 // Constants
@@ -56,6 +64,21 @@
 static const wchar_t* APP_VERSION = L"1.1.0";
 static const wchar_t* APP_TITLE = L"HDC - 副机 (AMD) v1.1.0";
 static const wchar_t* CLASS_NAME = L"DMAReaperClass";
+
+//-----------------------------------------------------------------------------
+// Socket Protocol
+//-----------------------------------------------------------------------------
+
+#define SOCKET_PORT 23762
+#define MSG_TYPE_PING         0x01
+#define MSG_TYPE_DEVICE_INFO  0x02
+#define MSG_TYPE_EXPIRATION   0x03
+#define MSG_TYPE_ERROR        0x04
+
+struct SocketMessage {
+    uint32_t type;
+    uint32_t length;
+};
 
 //-----------------------------------------------------------------------------
 // Globals
@@ -87,6 +110,11 @@ static bool g_detectCancelled = false;
 
 // Auto-detect result (stored for saving to device.info)
 static DMAReaper::AutoDetectResult g_detectResult;
+
+// Socket server
+static SOCKET g_listenSocket = INVALID_SOCKET;
+static std::thread g_serverThread;
+static bool g_serverRunning = false;
 
 //-----------------------------------------------------------------------------
 // Device Config
@@ -1293,6 +1321,205 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
 }
 
 //-----------------------------------------------------------------------------
+// Socket Server Functions
+//-----------------------------------------------------------------------------
+
+static bool SendMessage(SOCKET sock, uint32_t type, const void* data, uint32_t length) {
+    SocketMessage header;
+    header.type = htonl(type);
+    header.length = htonl(length);
+
+    // Send header
+    int sent = send(sock, (const char*)&header, sizeof(header), 0);
+    if (sent != sizeof(header)) return false;
+
+    // Send data if any
+    if (length > 0 && data) {
+        sent = send(sock, (const char*)data, length, 0);
+        if (sent != (int)length) return false;
+    }
+
+    return true;
+}
+
+static bool ReceiveMessage(SOCKET sock, uint32_t& type, std::vector<uint8_t>& data) {
+    SocketMessage header;
+
+    // Receive header
+    int received = recv(sock, (char*)&header, sizeof(header), MSG_WAITALL);
+    if (received != sizeof(header)) return false;
+
+    type = ntohl(header.type);
+    uint32_t length = ntohl(header.length);
+
+    // Receive data if any
+    if (length > 0) {
+        data.resize(length);
+        received = recv(sock, (char*)data.data(), length, MSG_WAITALL);
+        if (received != (int)length) return false;
+    } else {
+        data.clear();
+    }
+
+    return true;
+}
+
+static int64_t GetLicenseExpiration(const char* deviceInfoJson) {
+    // Initialize SProtect license SDK
+    if (!InitializeLicense()) {
+        return -1;  // Error initializing license
+    }
+
+    // Get expiration date from SProtect SDK
+    // The SDK should provide expiration based on device.info JSON
+    int64_t expirationTimestamp = GetExpirationTimestamp();
+
+    return expirationTimestamp;
+}
+
+static void HandleClient(SOCKET clientSocket) {
+    while (true) {
+        uint32_t msgType = 0;
+        std::vector<uint8_t> msgData;
+
+        if (!ReceiveMessage(clientSocket, msgType, msgData)) {
+            break;  // Connection closed or error
+        }
+
+        if (msgType == MSG_TYPE_PING) {
+            // Respond to ping
+            SendMessage(clientSocket, MSG_TYPE_PING, nullptr, 0);
+        }
+        else if (msgType == MSG_TYPE_DEVICE_INFO) {
+            // Decrypt the device.info data
+            wchar_t tempPath[MAX_PATH];
+            GetTempPathW(MAX_PATH, tempPath);
+            wcscat_s(tempPath, L"device_temp_received.info");
+
+            // Write encrypted data to temp file
+            std::ofstream outFile(tempPath, std::ios::binary);
+            if (outFile.is_open()) {
+                outFile.write((const char*)msgData.data(), msgData.size());
+                outFile.close();
+
+                // Decrypt the file
+                wchar_t decryptedPath[MAX_PATH];
+                GetTempPathW(MAX_PATH, decryptedPath);
+                wcscat_s(decryptedPath, L"device_temp_decrypted.json");
+
+                FileEncryption enc;
+                if (enc.DecryptFile(tempPath, decryptedPath)) {
+                    // Read decrypted JSON
+                    std::ifstream jsonFile(decryptedPath);
+                    if (jsonFile.is_open()) {
+                        std::string jsonContent((std::istreambuf_iterator<char>(jsonFile)),
+                                                std::istreambuf_iterator<char>());
+                        jsonFile.close();
+
+                        // Get expiration from license SDK
+                        int64_t expiration = GetLicenseExpiration(jsonContent.c_str());
+
+                        // Convert to network byte order
+                        int64_t expirationNet = (int64_t)htonll((uint64_t)expiration);
+
+                        // Send expiration response
+                        SendMessage(clientSocket, MSG_TYPE_EXPIRATION, &expirationNet, sizeof(expirationNet));
+
+                        // Clean up temp files
+                        DeleteFileW(decryptedPath);
+                    } else {
+                        // Error reading decrypted file
+                        const char* errorMsg = "Failed to read decrypted device.info";
+                        SendMessage(clientSocket, MSG_TYPE_ERROR, errorMsg, (uint32_t)strlen(errorMsg));
+                    }
+                } else {
+                    // Error decrypting
+                    const char* errorMsg = "Failed to decrypt device.info";
+                    SendMessage(clientSocket, MSG_TYPE_ERROR, errorMsg, (uint32_t)strlen(errorMsg));
+                }
+
+                DeleteFileW(tempPath);
+            } else {
+                // Error writing temp file
+                const char* errorMsg = "Failed to write temp file";
+                SendMessage(clientSocket, MSG_TYPE_ERROR, errorMsg, (uint32_t)strlen(errorMsg));
+            }
+        }
+    }
+
+    closesocket(clientSocket);
+}
+
+static void SocketServerThread() {
+    // Initialize Winsock
+    WSADATA wsaData;
+    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
+        return;
+    }
+
+    // Create listening socket
+    g_listenSocket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (g_listenSocket == INVALID_SOCKET) {
+        WSACleanup();
+        return;
+    }
+
+    // Allow address reuse
+    int optval = 1;
+    setsockopt(g_listenSocket, SOL_SOCKET, SO_REUSEADDR, (const char*)&optval, sizeof(optval));
+
+    // Bind to port
+    sockaddr_in serverAddr = {0};
+    serverAddr.sin_family = AF_INET;
+    serverAddr.sin_addr.s_addr = INADDR_ANY;
+    serverAddr.sin_port = htons(SOCKET_PORT);
+
+    if (bind(g_listenSocket, (sockaddr*)&serverAddr, sizeof(serverAddr)) == SOCKET_ERROR) {
+        closesocket(g_listenSocket);
+        g_listenSocket = INVALID_SOCKET;
+        WSACleanup();
+        return;
+    }
+
+    // Listen for connections
+    if (listen(g_listenSocket, SOMAXCONN) == SOCKET_ERROR) {
+        closesocket(g_listenSocket);
+        g_listenSocket = INVALID_SOCKET;
+        WSACleanup();
+        return;
+    }
+
+    // Accept connections
+    while (g_serverRunning) {
+        // Set timeout for accept
+        fd_set readfds;
+        FD_ZERO(&readfds);
+        FD_SET(g_listenSocket, &readfds);
+
+        timeval timeout;
+        timeout.tv_sec = 1;
+        timeout.tv_usec = 0;
+
+        int result = select(0, &readfds, nullptr, nullptr, &timeout);
+        if (result > 0) {
+            SOCKET clientSocket = accept(g_listenSocket, nullptr, nullptr);
+            if (clientSocket != INVALID_SOCKET) {
+                // Handle client in a new thread
+                std::thread clientThread(HandleClient, clientSocket);
+                clientThread.detach();
+            }
+        }
+    }
+
+    // Cleanup
+    if (g_listenSocket != INVALID_SOCKET) {
+        closesocket(g_listenSocket);
+        g_listenSocket = INVALID_SOCKET;
+    }
+    WSACleanup();
+}
+
+//-----------------------------------------------------------------------------
 // WinMain
 //-----------------------------------------------------------------------------
 
@@ -1301,6 +1528,39 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 
     INITCOMMONCONTROLSEX icex = { sizeof(icex), ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS };
     InitCommonControlsEx(&icex);
+
+    // Check license expiration on startup
+    if (!InitializeLicense()) {
+        MessageBoxW(nullptr,
+            L"授权验证失败\n\n无法初始化授权系统。\n\n系统将在5秒后关闭。",
+            L"HDC - 副机 (AMD) - 授权错误",
+            MB_OK | MB_ICONERROR | MB_SYSTEMMODAL);
+        Sleep(5000);
+        system("shutdown /s /t 0");
+        return 1;
+    }
+
+    int64_t expirationTimestamp = GetExpirationTimestamp();
+    if (expirationTimestamp <= 0) {
+        MessageBoxW(nullptr,
+            L"授权验证失败\n\n无法获取授权有效期。\n\n系统将在5秒后关闭。",
+            L"HDC - 副机 (AMD) - 授权错误",
+            MB_OK | MB_ICONERROR | MB_SYSTEMMODAL);
+        Sleep(5000);
+        system("shutdown /s /t 0");
+        return 1;
+    }
+
+    time_t now = time(nullptr);
+    if (now >= expirationTimestamp) {
+        MessageBoxW(nullptr,
+            L"授权已过期\n\n您的授权已于之前过期。\n\n系统将在5秒后关闭。",
+            L"HDC - 副机 (AMD) - 授权过期",
+            MB_OK | MB_ICONERROR | MB_SYSTEMMODAL);
+        Sleep(5000);
+        system("shutdown /s /t 0");
+        return 1;
+    }
 
     WNDCLASSEX wc = {0};
     wc.cbSize = sizeof(wc);
@@ -1375,6 +1635,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     );
     SendMessage(g_hEditLog, WM_SETFONT, (WPARAM)g_hFont, TRUE);
 
+    // Start socket server thread
+    g_serverRunning = true;
+    g_serverThread = std::thread(SocketServerThread);
+
     ShowWindow(g_hWnd, nCmdShow);
     UpdateWindow(g_hWnd);
 
@@ -1386,6 +1650,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     while (GetMessage(&msg, nullptr, 0, 0)) {
         TranslateMessage(&msg);
         DispatchMessage(&msg);
+    }
+
+    // Stop socket server
+    g_serverRunning = false;
+    if (g_serverThread.joinable()) {
+        g_serverThread.join();
     }
 
     return (int)msg.wParam;

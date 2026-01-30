@@ -1,5 +1,7 @@
 ﻿#pragma execution_character_set("utf-8")
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -11,6 +13,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <ctime>
 #include <iomanip>
 #include <sstream>
 #include <string>
@@ -21,6 +24,7 @@
 #include <intrin.h>
 
 #pragma comment(lib, "setupapi.lib")
+#pragma comment(lib, "ws2_32.lib")
 
 namespace {
 
@@ -36,11 +40,17 @@ static const wchar_t* APP_TITLE = L"HDC - 主机 v1.1.0";
 //-----------------------------------------------------------------------------
 
 #define IDC_NOTE           101
-#define IDC_GENERATE       102
+#define IDC_SEND_DATA      102  // Changed from IDC_GENERATE
 #define IDC_OUTPUT         103
 #define IDC_PCI_DROPDOWN   104
 #define IDC_BACKUP_CHECK   105
 #define IDC_PCI_LABEL      106
+#define IDC_IP_EDIT        107  // SecondPC IP address input
+#define IDC_PORT_EDIT      108  // SecondPC port input
+#define IDC_CONNECT_BTN    109  // Connect to SecondPC button
+#define IDC_STATUS_LABEL   110  // Connection status display
+#define IDC_IP_LABEL       111  // Label for IP input
+#define IDC_PORT_LABEL     112  // Label for port input
 
 //-----------------------------------------------------------------------------
 // CPU and System Information Detection
@@ -573,6 +583,140 @@ std::optional<std::wstring> SaveJsonNearExe(const std::wstring& json) {
 }
 
 //-----------------------------------------------------------------------------
+// Registry Functions (SecondPC Settings & Expiration Date)
+//-----------------------------------------------------------------------------
+
+#define REGISTRY_KEY L"SOFTWARE\\HDC\\MainPC"
+
+static bool SaveToRegistry(const wchar_t* valueName, const wchar_t* data) {
+    HKEY hKey;
+    LONG result = RegCreateKeyExW(HKEY_CURRENT_USER, REGISTRY_KEY, 0, nullptr,
+                                   0, KEY_WRITE, nullptr, &hKey, nullptr);
+    if (result != ERROR_SUCCESS) return false;
+
+    result = RegSetValueExW(hKey, valueName, 0, REG_SZ,
+                           (const BYTE*)data, (DWORD)((wcslen(data) + 1) * sizeof(wchar_t)));
+    RegCloseKey(hKey);
+    return (result == ERROR_SUCCESS);
+}
+
+static bool LoadFromRegistry(const wchar_t* valueName, wchar_t* buffer, DWORD bufferSize) {
+    HKEY hKey;
+    LONG result = RegOpenKeyExW(HKEY_CURRENT_USER, REGISTRY_KEY, 0, KEY_READ, &hKey);
+    if (result != ERROR_SUCCESS) return false;
+
+    DWORD type = REG_SZ;
+    DWORD size = bufferSize * sizeof(wchar_t);
+    result = RegQueryValueExW(hKey, valueName, nullptr, &type, (BYTE*)buffer, &size);
+    RegCloseKey(hKey);
+    return (result == ERROR_SUCCESS);
+}
+
+//-----------------------------------------------------------------------------
+// Socket Communication Protocol
+//-----------------------------------------------------------------------------
+
+#pragma comment(lib, "ws2_32.lib")
+
+#define MSG_TYPE_PING         0x01
+#define MSG_TYPE_DEVICE_INFO  0x02
+#define MSG_TYPE_EXPIRATION   0x03
+#define MSG_TYPE_ERROR        0x04
+
+struct SocketMessage {
+    uint32_t type;
+    uint32_t length;
+    // Followed by data
+};
+
+static bool InitializeWinsock() {
+    static bool initialized = false;
+    if (initialized) return true;
+
+    WSADATA wsaData;
+    int result = WSAStartup(MAKEWORD(2, 2), &wsaData);
+    if (result == 0) {
+        initialized = true;
+        return true;
+    }
+    return false;
+}
+
+static SOCKET ConnectToSecondPC(const wchar_t* ipAddress, int port) {
+    if (!InitializeWinsock()) return INVALID_SOCKET;
+
+    SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (sock == INVALID_SOCKET) return INVALID_SOCKET;
+
+    // Set timeout
+    DWORD timeout = 5000; // 5 seconds
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (char*)&timeout, sizeof(timeout));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (char*)&timeout, sizeof(timeout));
+
+    // Convert IP address
+    char ipAddressA[64];
+    WideCharToMultiByte(CP_ACP, 0, ipAddress, -1, ipAddressA, sizeof(ipAddressA), nullptr, nullptr);
+
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((u_short)port);
+    addr.sin_addr.s_addr = inet_addr(ipAddressA);
+
+    if (connect(sock, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR) {
+        closesocket(sock);
+        return INVALID_SOCKET;
+    }
+
+    return sock;
+}
+
+static bool SendMessage(SOCKET sock, uint32_t type, const void* data, uint32_t length) {
+    SocketMessage msg;
+    msg.type = htonl(type);
+    msg.length = htonl(length);
+
+    // Send header
+    if (send(sock, (char*)&msg, sizeof(msg), 0) != sizeof(msg)) {
+        return false;
+    }
+
+    // Send data if any
+    if (length > 0 && data) {
+        if (send(sock, (char*)data, length, 0) != (int)length) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static bool ReceiveMessage(SOCKET sock, uint32_t& type, std::vector<uint8_t>& data) {
+    SocketMessage msg;
+
+    // Receive header
+    int received = recv(sock, (char*)&msg, sizeof(msg), 0);
+    if (received != sizeof(msg)) {
+        return false;
+    }
+
+    type = ntohl(msg.type);
+    uint32_t length = ntohl(msg.length);
+
+    // Receive data if any
+    if (length > 0) {
+        data.resize(length);
+        int totalReceived = 0;
+        while (totalReceived < (int)length) {
+            received = recv(sock, (char*)&data[totalReceived], length - totalReceived, 0);
+            if (received <= 0) return false;
+            totalReceived += received;
+        }
+    }
+
+    return true;
+}
+
+//-----------------------------------------------------------------------------
 // UI State
 //-----------------------------------------------------------------------------
 
@@ -581,7 +725,86 @@ struct UiState {
     HWND pciDropdown = nullptr;
     HWND backupCheck = nullptr;
     HWND pciLabel = nullptr;
+    HWND ipEdit = nullptr;        // SecondPC IP address input
+    HWND portEdit = nullptr;      // SecondPC port input
+    HWND connectBtn = nullptr;    // Connect button
+    HWND statusLabel = nullptr;   // Connection status
+    HWND ipLabel = nullptr;       // IP label
+    HWND portLabel = nullptr;     // Port label
 };
+
+//-----------------------------------------------------------------------------
+// Helper Functions
+//-----------------------------------------------------------------------------
+
+static void LoadSecondPCSettings(UiState* state) {
+    wchar_t ip[64] = L"";
+    wchar_t port[16] = L"23762";
+
+    if (LoadFromRegistry(L"SecondPC_IP", ip, 64)) {
+        SetWindowTextW(state->ipEdit, ip);
+    }
+    if (LoadFromRegistry(L"SecondPC_Port", port, 16)) {
+        SetWindowTextW(state->portEdit, port);
+    }
+}
+
+static void SaveSecondPCSettings(UiState* state) {
+    wchar_t ip[64] = L"";
+    wchar_t port[16] = L"";
+
+    GetWindowTextW(state->ipEdit, ip, 64);
+    GetWindowTextW(state->portEdit, port, 16);
+
+    SaveToRegistry(L"SecondPC_IP", ip);
+    SaveToRegistry(L"SecondPC_Port", port);
+}
+
+static void UpdateStatusLabel(HWND statusLabel, const wchar_t* text, bool success) {
+    SetWindowTextW(statusLabel, text);
+    // Could also change color here if needed
+}
+
+static void AppendOutput(HWND output, const wchar_t* text) {
+    int len = GetWindowTextLengthW(output);
+    SendMessageW(output, EM_SETSEL, len, len);
+    SendMessageW(output, EM_REPLACESEL, FALSE, (LPARAM)text);
+}
+
+static bool TestConnection(const wchar_t* ip, int port, HWND statusLabel, HWND output) {
+    AppendOutput(output, L"\r\n[连接测试]\r\n");
+    AppendOutput(output, L"正在连接到副机...\r\n");
+
+    SOCKET sock = ConnectToSecondPC(ip, port);
+    if (sock == INVALID_SOCKET) {
+        UpdateStatusLabel(statusLabel, L"状态: 连接失败", false);
+        AppendOutput(output, L"❌ 连接失败！请检查IP地址和端口。\r\n");
+        return false;
+    }
+
+    // Send ping
+    if (!SendMessage(sock, MSG_TYPE_PING, nullptr, 0)) {
+        UpdateStatusLabel(statusLabel, L"状态: 连接失败", false);
+        AppendOutput(output, L"❌ 发送测试消息失败！\r\n");
+        closesocket(sock);
+        return false;
+    }
+
+    // Receive pong
+    uint32_t type;
+    std::vector<uint8_t> data;
+    if (!ReceiveMessage(sock, type, data) || type != MSG_TYPE_PING) {
+        UpdateStatusLabel(statusLabel, L"状态: 连接失败", false);
+        AppendOutput(output, L"❌ 未收到响应！\r\n");
+        closesocket(sock);
+        return false;
+    }
+
+    closesocket(sock);
+    UpdateStatusLabel(statusLabel, L"状态: 已连接", true);
+    AppendOutput(output, L"✓ 连接成功！\r\n");
+    return true;
+}
 
 //-----------------------------------------------------------------------------
 // Window Procedure
@@ -607,7 +830,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             HWND note = CreateWindowExW(
                 0,
                 L"STATIC",
-                L"点击'生成'按钮收集系统信息并生成配置文件。",
+                L"输入副机IP地址和端口，点击'连接副机'测试连接，然后点击'发送数据'发送配置。",
                 WS_CHILD | WS_VISIBLE,
                 16, 16, 600, 24,
                 hwnd,
@@ -616,18 +839,96 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 nullptr);
             SendMessageW(note, WM_SETFONT, (WPARAM)font, TRUE);
 
-            // Generate button
-            HWND btn = CreateWindowExW(
+            // IP Label
+            state->ipLabel = CreateWindowExW(
                 0,
-                L"BUTTON",
-                L"生成",
-                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                16, 52, 200, 40,
+                L"STATIC",
+                L"副机IP:",
+                WS_CHILD | WS_VISIBLE | SS_LEFT,
+                16, 52, 70, 20,
                 hwnd,
-                (HMENU)IDC_GENERATE,
+                (HMENU)IDC_IP_LABEL,
                 create->hInstance,
                 nullptr);
-            SendMessageW(btn, WM_SETFONT, (WPARAM)font, TRUE);
+            SendMessageW(state->ipLabel, WM_SETFONT, (WPARAM)font, TRUE);
+
+            // IP Edit
+            state->ipEdit = CreateWindowExW(
+                WS_EX_CLIENTEDGE,
+                L"EDIT",
+                L"",
+                WS_CHILD | WS_VISIBLE | ES_LEFT | ES_AUTOHSCROLL,
+                90, 50, 150, 24,
+                hwnd,
+                (HMENU)IDC_IP_EDIT,
+                create->hInstance,
+                nullptr);
+            SendMessageW(state->ipEdit, WM_SETFONT, (WPARAM)font, TRUE);
+
+            // Port Label
+            state->portLabel = CreateWindowExW(
+                0,
+                L"STATIC",
+                L"端口:",
+                WS_CHILD | WS_VISIBLE | SS_LEFT,
+                250, 52, 50, 20,
+                hwnd,
+                (HMENU)IDC_PORT_LABEL,
+                create->hInstance,
+                nullptr);
+            SendMessageW(state->portLabel, WM_SETFONT, (WPARAM)font, TRUE);
+
+            // Port Edit (default 23762)
+            state->portEdit = CreateWindowExW(
+                WS_EX_CLIENTEDGE,
+                L"EDIT",
+                L"23762",
+                WS_CHILD | WS_VISIBLE | ES_LEFT | ES_AUTOHSCROLL | ES_NUMBER,
+                305, 50, 70, 24,
+                hwnd,
+                (HMENU)IDC_PORT_EDIT,
+                create->hInstance,
+                nullptr);
+            SendMessageW(state->portEdit, WM_SETFONT, (WPARAM)font, TRUE);
+
+            // Connect Button
+            state->connectBtn = CreateWindowExW(
+                0,
+                L"BUTTON",
+                L"连接副机",
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                385, 48, 90, 28,
+                hwnd,
+                (HMENU)IDC_CONNECT_BTN,
+                create->hInstance,
+                nullptr);
+            SendMessageW(state->connectBtn, WM_SETFONT, (WPARAM)font, TRUE);
+
+            // Connection Status Label
+            state->statusLabel = CreateWindowExW(
+                0,
+                L"STATIC",
+                L"状态: 未连接",
+                WS_CHILD | WS_VISIBLE | SS_LEFT,
+                485, 52, 120, 20,
+                hwnd,
+                (HMENU)IDC_STATUS_LABEL,
+                create->hInstance,
+                nullptr);
+            SendMessageW(state->statusLabel, WM_SETFONT, (WPARAM)font, TRUE);
+
+            // Send Data button (formerly Generate)
+            HWND sendBtn = CreateWindowExW(
+                0,
+                L"BUTTON",
+                L"发送数据",
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                16, 85, 120, 35,
+                hwnd,
+                (HMENU)IDC_SEND_DATA,
+                create->hInstance,
+                nullptr);
+            SendMessageW(sendBtn, WM_SETFONT, (WPARAM)font, TRUE);
 
             // Backup PCI checkbox
             state->backupCheck = CreateWindowExW(
@@ -635,7 +936,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 L"BUTTON",
                 L"设置备用PCI地址",
                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                230, 56, 150, 24,
+                145, 88, 150, 24,
                 hwnd,
                 (HMENU)IDC_BACKUP_CHECK,
                 create->hInstance,
@@ -648,7 +949,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 L"STATIC",
                 L"选择备用设备:",
                 WS_CHILD | SS_LEFT,  // Initially hidden
-                390, 58, 90, 20,
+                310, 90, 90, 20,
                 hwnd,
                 (HMENU)IDC_PCI_LABEL,
                 create->hInstance,
@@ -661,7 +962,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 WC_COMBOBOXW,
                 L"",
                 WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL,  // Initially hidden
-                16, 98, 548, 300,
+                16, 125, 580, 300,
                 hwnd,
                 (HMENU)IDC_PCI_DROPDOWN,
                 create->hInstance,
@@ -688,12 +989,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 WC_EDITW,
                 L"",
                 WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL,
-                16, 140, 548, 188,
+                16, 160, 580, 188,
                 hwnd,
                 (HMENU)IDC_OUTPUT,
                 create->hInstance,
                 nullptr);
             SendMessageW(state->output, WM_SETFONT, (WPARAM)font, TRUE);
+
+            // Load saved SecondPC IP and Port from registry
+            LoadSecondPCSettings(state);
 
             // Show system info
             std::wostringstream ss;
@@ -743,8 +1047,56 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
-            if (LOWORD(wParam) == IDC_GENERATE && HIWORD(wParam) == BN_CLICKED) {
+            if (LOWORD(wParam) == IDC_CONNECT_BTN && HIWORD(wParam) == BN_CLICKED) {
                 if (!state) return 0;
+
+                // Get IP and port
+                wchar_t ip[64] = L"";
+                wchar_t portStr[16] = L"";
+                GetWindowTextW(state->ipEdit, ip, 64);
+                GetWindowTextW(state->portEdit, portStr, 16);
+
+                if (wcslen(ip) == 0) {
+                    MessageBoxW(hwnd, L"请输入副机IP地址！", APP_TITLE, MB_OK | MB_ICONWARNING);
+                    return 0;
+                }
+
+                int port = _wtoi(portStr);
+                if (port <= 0 || port > 65535) {
+                    MessageBoxW(hwnd, L"端口号无效！", APP_TITLE, MB_OK | MB_ICONWARNING);
+                    return 0;
+                }
+
+                // Save settings
+                SaveSecondPCSettings(state);
+
+                // Test connection
+                TestConnection(ip, port, state->statusLabel, state->output);
+
+                return 0;
+            }
+
+            if (LOWORD(wParam) == IDC_SEND_DATA && HIWORD(wParam) == BN_CLICKED) {
+                if (!state) return 0;
+
+                AppendOutput(state->output, L"\r\n[发送数据到副机]\r\n");
+
+                // Get IP and port
+                wchar_t ip[64] = L"";
+                wchar_t portStr[16] = L"";
+                GetWindowTextW(state->ipEdit, ip, 64);
+                GetWindowTextW(state->portEdit, portStr, 16);
+
+                if (wcslen(ip) == 0) {
+                    MessageBoxW(hwnd, L"请先输入副机IP地址！", APP_TITLE, MB_OK | MB_ICONWARNING);
+                    return 0;
+                }
+
+                int port = _wtoi(portStr);
+                if (port <= 0 || port > 65535) {
+                    MessageBoxW(hwnd, L"端口号无效！", APP_TITLE, MB_OK | MB_ICONWARNING);
+                    return 0;
+                }
 
                 // Check if backup PCI is enabled
                 BOOL useBackup = (SendMessageW(state->backupCheck, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -758,47 +1110,114 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                 }
 
+                // Build JSON
+                AppendOutput(state->output, L"正在生成配置数据...\r\n");
                 auto json = BuildJson(g_systemInfo, backupPci);
-                auto saved = SaveJsonNearExe(json);
 
-                if (saved.has_value()) {
-                    std::wstring message = L"已保存配置文件:\r\n";
-                    message += *saved;
-                    message += L"\r\n\r\n";
-                    message += L"[文件内容]\r\n";
-                    message += L"CPU: " + g_systemInfo.cpuVendorString + L"\r\n";
-                    message += L"内存: " + std::to_wstring(g_systemInfo.totalPhysicalMemoryGB) + L" GB\r\n";
-                    message += L"PCI总线: 待检测 (将由副机自动检测)\r\n";
+                // Encrypt the JSON (same as device.info file)
+                AppendOutput(state->output, L"正在加密数据...\r\n");
+                FileEncryption enc;
+                std::vector<uint8_t> encryptedData;
+                if (!enc.EncryptBuffer(json.data(), json.size(), encryptedData)) {
+                    AppendOutput(state->output, L"❌ 加密失败！\r\n");
+                    MessageBoxW(hwnd, L"数据加密失败！", APP_TITLE, MB_OK | MB_ICONERROR);
+                    return 0;
+                }
 
-                    if (backupPci && backupPci->valid) {
-                        wchar_t backupStr[128] = {};
-                        swprintf_s(backupStr, L"备用PCI: [%d:%d:%d] %s\r\n",
-                            (int)backupPci->bus, (int)backupPci->device, (int)backupPci->function,
-                            backupPci->description.c_str());
-                        message += backupStr;
-                    }
+                // Connect to SecondPC
+                AppendOutput(state->output, L"正在连接副机...\r\n");
+                SOCKET sock = ConnectToSecondPC(ip, port);
+                if (sock == INVALID_SOCKET) {
+                    AppendOutput(state->output, L"❌ 连接失败！请检查副机是否在线。\r\n");
+                    UpdateStatusLabel(state->statusLabel, L"状态: 连接失败", false);
+                    MessageBoxW(hwnd, L"无法连接到副机！\n\n请检查：\n- 副机软件是否运行\n- IP地址和端口是否正确\n- 网络连接是否正常", APP_TITLE, MB_OK | MB_ICONERROR);
+                    return 0;
+                }
 
-                    SetWindowTextW(state->output, message.c_str());
+                // Send encrypted device.info
+                AppendOutput(state->output, L"正在发送数据...\r\n");
+                if (!SendMessage(sock, MSG_TYPE_DEVICE_INFO, encryptedData.data(), (uint32_t)encryptedData.size())) {
+                    AppendOutput(state->output, L"❌ 发送数据失败！\r\n");
+                    closesocket(sock);
+                    MessageBoxW(hwnd, L"发送数据失败！", APP_TITLE, MB_OK | MB_ICONERROR);
+                    return 0;
+                }
 
-                    // Show message box
-                    MessageBoxW(
-                        hwnd,
-                        L"配置文件已生成！\n\n请将 device.info 文件复制到副机。",
+                // Receive expiration date response
+                AppendOutput(state->output, L"等待副机响应...\r\n");
+                uint32_t responseType;
+                std::vector<uint8_t> responseData;
+                if (!ReceiveMessage(sock, responseType, responseData)) {
+                    AppendOutput(state->output, L"❌ 未收到响应！\r\n");
+                    closesocket(sock);
+                    MessageBoxW(hwnd, L"未收到副机响应！", APP_TITLE, MB_OK | MB_ICONERROR);
+                    return 0;
+                }
+
+                closesocket(sock);
+
+                if (responseType == MSG_TYPE_ERROR) {
+                    AppendOutput(state->output, L"❌ 副机返回错误！\r\n");
+                    MessageBoxW(hwnd, L"副机处理数据时出错！", APP_TITLE, MB_OK | MB_ICONERROR);
+                    return 0;
+                }
+
+                if (responseType != MSG_TYPE_EXPIRATION || responseData.size() != sizeof(int64_t)) {
+                    AppendOutput(state->output, L"❌ 响应格式错误！\r\n");
+                    MessageBoxW(hwnd, L"副机响应格式错误！", APP_TITLE, MB_OK | MB_ICONERROR);
+                    return 0;
+                }
+
+                // Parse expiration timestamp (Unix timestamp in seconds)
+                int64_t expirationTimestamp;
+                memcpy(&expirationTimestamp, responseData.data(), sizeof(int64_t));
+                expirationTimestamp = _byteswap_uint64(expirationTimestamp); // Network byte order
+
+                // Save expiration date to registry
+                wchar_t expirationStr[32];
+                swprintf(expirationStr, 32, L"%lld", expirationTimestamp);
+                SaveToRegistry(L"ExpirationDate", expirationStr);
+
+                // Convert to readable format
+                time_t expTime = (time_t)expirationTimestamp;
+                struct tm tmInfo;
+                localtime_s(&tmInfo, &expTime);
+                wchar_t dateStr[64];
+                wcsftime(dateStr, 64, L"%Y-%m-%d %H:%M:%S", &tmInfo);
+
+                // Calculate days remaining
+                time_t now = time(nullptr);
+                int64_t secondsRemaining = expirationTimestamp - now;
+                int daysRemaining = (int)(secondsRemaining / 86400);
+
+                // Show result
+                wchar_t resultMsg[512];
+                swprintf(resultMsg, 512,
+                    L"✓ 数据发送成功！\r\n\r\n"
+                    L"授权到期时间: %s\r\n"
+                    L"剩余天数: %d 天\r\n",
+                    dateStr, daysRemaining);
+                AppendOutput(state->output, resultMsg);
+
+                UpdateStatusLabel(state->statusLabel, L"状态: 已同步", true);
+
+                if (daysRemaining <= 0) {
+                    MessageBoxW(hwnd,
+                        L"⚠ 授权已过期！\n\n主机将立即关机。",
                         APP_TITLE,
-                        MB_OK | MB_ICONINFORMATION);
-
-                    // Open Windows Explorer to the file location
-                    std::wstring explorerCmd = L"/select,\"" + *saved + L"\"";
-                    ShellExecuteW(hwnd, L"open", L"explorer.exe", explorerCmd.c_str(), nullptr, SW_SHOW);
+                        MB_OK | MB_ICONWARNING);
+                    // Force shutdown
+                    system("shutdown /s /t 0");
+                } else if (daysRemaining < 7) {
+                    swprintf(resultMsg, 512,
+                        L"⚠ 授权即将到期！\n\n剩余时间: %d 天\n到期时间: %s\n\n请及时续费！",
+                        daysRemaining, dateStr);
+                    MessageBoxW(hwnd, resultMsg, APP_TITLE, MB_OK | MB_ICONWARNING);
                 } else {
-                    DWORD err = GetLastError();
-                    std::wstring message = L"写入配置文件失败。\r\n";
-                    message += L"错误: ";
-                    message += std::to_wstring(err);
-                    message += L" ";
-                    message += GetLastErrorMessage(err);
-                    message += L"\r\n";
-                    SetWindowTextW(state->output, message.c_str());
+                    swprintf(resultMsg, 512,
+                        L"数据发送成功！\n\n剩余时间: %d 天\n到期时间: %s",
+                        daysRemaining, dateStr);
+                    MessageBoxW(hwnd, resultMsg, APP_TITLE, MB_OK | MB_ICONINFORMATION);
                 }
 
                 return 0;
@@ -814,15 +1233,30 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             int margin = 16;
 
+            // Top row: Note label
             MoveWindow(GetDlgItem(hwnd, IDC_NOTE), margin, 16, width - margin * 2, 24, TRUE);
-            MoveWindow(GetDlgItem(hwnd, IDC_GENERATE), margin, 52, 200, 40, TRUE);
-            MoveWindow(state->backupCheck, 230, 56, 150, 24, TRUE);
-            MoveWindow(state->pciLabel, 390, 58, 90, 20, TRUE);
-            MoveWindow(state->pciDropdown, margin, 98, width - margin * 2, 300, TRUE);
 
-            // Adjust output position based on checkbox state
+            // Second row: IP input, Port input, Connect button, Status
+            MoveWindow(state->ipLabel, margin, 52, 70, 20, TRUE);
+            MoveWindow(state->ipEdit, 90, 50, 150, 24, TRUE);
+            MoveWindow(state->portLabel, 250, 52, 50, 20, TRUE);
+            MoveWindow(state->portEdit, 305, 50, 70, 24, TRUE);
+            MoveWindow(state->connectBtn, 385, 48, 90, 28, TRUE);
+            MoveWindow(state->statusLabel, 485, 52, width - 485 - margin, 20, TRUE);
+
+            // Third row: Send Data button, Backup checkbox
+            MoveWindow(GetDlgItem(hwnd, IDC_SEND_DATA), margin, 85, 120, 35, TRUE);
+            MoveWindow(state->backupCheck, 145, 88, 150, 24, TRUE);
+            MoveWindow(state->pciLabel, 310, 90, 90, 20, TRUE);
+
+            // Fourth row: PCI dropdown (if visible)
             BOOL checked = (SendMessageW(state->backupCheck, BM_GETCHECK, 0, 0) == BST_CHECKED);
-            int outputTop = checked ? 140 : 108;
+            if (checked) {
+                MoveWindow(state->pciDropdown, margin, 125, width - margin * 2, 300, TRUE);
+            }
+
+            // Output textbox
+            int outputTop = checked ? 160 : 130;
             int outputHeight = height - outputTop - margin;
             if (outputHeight < 100) outputHeight = 100;
             MoveWindow(state->output, margin, outputTop, width - margin * 2, outputHeight, TRUE);
@@ -916,11 +1350,11 @@ static bool CreateScheduledTask() {
     swprintf(exePath, MAX_PATH, L"%s\\HDC\\MainPC.exe", appDataPath);
 
     // Create scheduled task using schtasks.exe
-    // Task runs every 1 hour with --hide flag
+    // Task runs on system startup (login) and repeats every 1 hour
     wchar_t cmd[1024];
     swprintf(cmd, 1024,
-        L"schtasks /Create /F /SC HOURLY /TN \"HDC_MainPC\" /TR \"\\\"%s\\\" --hide\" "
-        L"/RL HIGHEST /IT",
+        L"schtasks /Create /F /SC ONLOGON /TN \"HDC_MainPC\" /TR \"\\\"%s\\\" --hide\" "
+        L"/RL HIGHEST /IT /RI 60",
         exePath);
 
     int result = _wsystem(cmd);
@@ -952,6 +1386,15 @@ static void PerformAutoInstall() {
             MB_OK | MB_ICONERROR);
         return;
     }
+
+    // Success
+    MessageBoxW(nullptr,
+        L"HDC已成功安装！\n\n"
+        L"安装位置: %APPDATA%\\HDC\\MainPC.exe\n"
+        L"自动启动: 开机启动 + 每小时运行\n\n"
+        L"软件将在后台运行。",
+        L"HDC - 安装成功",
+        MB_OK | MB_ICONINFORMATION);
 }
 
 int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int nCmdShow) {
@@ -975,6 +1418,37 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int nCmdSh
 
     // Perform auto-install on first run (AppData + Scheduled Task)
     PerformAutoInstall();
+
+    // Check expiration date on startup
+    wchar_t expirationStr[32] = L"";
+    if (LoadFromRegistry(L"ExpirationDate", expirationStr, 32)) {
+        int64_t expirationTimestamp = _wtoi64(expirationStr);
+        time_t now = time(nullptr);
+
+        if (expirationTimestamp > 0 && now >= expirationTimestamp) {
+            // License expired!
+            time_t expTime = (time_t)expirationTimestamp;
+            struct tm tmInfo;
+            localtime_s(&tmInfo, &expTime);
+            wchar_t dateStr[64];
+            wcsftime(dateStr, 64, L"%Y-%m-%d %H:%M:%S", &tmInfo);
+
+            wchar_t msg[256];
+            swprintf(msg, 256,
+                L"授权已过期！\n\n"
+                L"到期时间: %s\n\n"
+                L"主机将立即关机。\n\n"
+                L"请联系管理员续费。",
+                dateStr);
+
+            MessageBoxW(nullptr, msg, L"HDC - 授权过期",
+                MB_OK | MB_ICONERROR | MB_SYSTEMMODAL);
+
+            // Force shutdown
+            system("shutdown /s /t 0");
+            return 1;
+        }
+    }
 
     INITCOMMONCONTROLSEX icc{};
     icc.dwSize = sizeof(icc);
