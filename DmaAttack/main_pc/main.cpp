@@ -828,6 +828,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             return 0;
         }
+        case WM_CLOSE:
+            // Hide window instead of closing when user clicks X
+            ShowWindow(hwnd, SW_HIDE);
+            return 0;
         case WM_DESTROY:
             PostQuitMessage(0);
             return 0;
