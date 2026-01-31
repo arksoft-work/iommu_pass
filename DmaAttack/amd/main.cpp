@@ -53,6 +53,7 @@
 #define WM_OPERATION_DONE   (WM_USER + 2)
 #define WM_DIAG_PROGRESS    (WM_USER + 3)  // Diagnosis progress update
 #define WM_LICENSE_REQUEST  (WM_USER + 4)  // License request received
+#define WM_UPDATE_BUTTONS   (WM_USER + 5)  // Update button states
 
 // Operation result types
 #define OP_DETECT_SUCCESS   1
@@ -117,6 +118,9 @@ static DMAReaper::AutoDetectResult g_detectResult;
 static SOCKET g_listenSocket = INVALID_SOCKET;
 static std::thread g_serverThread;
 static bool g_serverRunning = false;
+
+// Cached expiration timestamp (retrieved at startup, used by socket handler)
+static int64_t g_cachedExpirationTimestamp = 0;
 
 //-----------------------------------------------------------------------------
 // Device Config
@@ -291,6 +295,61 @@ static DeviceConfig LoadDeviceConfig(const wchar_t* path) {
             }
             if (*p == ',') p++;
             else if (*p && *p != ',') break;  // Malformed, stop
+        }
+    }
+
+    config.valid = true;
+    return config;
+}
+
+/**
+ * ParseDeviceConfigFromJson - Parse device config from JSON string
+ * Used when receiving device.info via socket
+ */
+static DeviceConfig ParseDeviceConfigFromJson(const char* json) {
+    DeviceConfig config;
+
+    // Parse primary PCI device information (may be 255 if not detected yet)
+    GetJsonInt(json, "bus", config.bus);
+    GetJsonInt(json, "device", config.device);
+    GetJsonInt(json, "function", config.function);
+
+    // Parse backup PCI device information
+    GetJsonInt(json, "backupBus", config.backupBus);
+    GetJsonInt(json, "backupDevice", config.backupDevice);
+    GetJsonInt(json, "backupFunction", config.backupFunction);
+
+    // Parse system information
+    GetJsonString(json, "cpuType", config.cpuTypeStr, sizeof(config.cpuTypeStr));
+    GetJsonString(json, "cpuBrand", config.cpuBrand, sizeof(config.cpuBrand));
+    GetJsonUInt64(json, "ramSizeGB", config.ramSizeGB);
+    GetJsonUInt64(json, "ramSizeBytes", config.ramSizeBytes);
+
+    // Determine CPU type enum from string
+    if (_stricmp(config.cpuTypeStr, "AMD") == 0) {
+        config.cpuType = CpuType::AMD;
+    } else if (_stricmp(config.cpuTypeStr, "Intel") == 0) {
+        config.cpuType = CpuType::Intel;
+    } else {
+        config.cpuType = CpuType::Unknown;
+    }
+
+    // Parse physical memory map
+    char memMapBuf[4096] = {0};
+    if (GetJsonString(json, "memoryMap", memMapBuf, sizeof(memMapBuf))) {
+        config.memoryMapRaw = memMapBuf;
+        const char* p = memMapBuf;
+        while (*p) {
+            uint64_t start = _strtoui64(p, const_cast<char**>(&p), 10);
+            if (*p == '-') {
+                p++;
+                uint64_t end = _strtoui64(p, const_cast<char**>(&p), 10);
+                if (end > start) {
+                    config.memoryMap.push_back({start, end});
+                }
+            }
+            if (*p == ',') p++;
+            else if (*p && *p != ',') break;
         }
     }
 
@@ -474,11 +533,11 @@ static void UpdateButtonStates() {
     // 检测可行性: enabled if file loaded and AMD CPU
     EnableWindow(g_hBtnDetect, hasFile && isAmd && !g_running);
 
-    // 开始操作: enabled if file loaded, AMD CPU, and PCI info valid
+    // 开始操作: enabled after detection success (hasPci means detection succeeded)
     EnableWindow(g_hBtnStart, hasFile && isAmd && hasPci && !g_running);
 
-    // 诊断: enabled after file loaded with valid PCI info
-    EnableWindow(g_hBtnDiagnose, hasFile && isAmd && hasPci && !g_running);
+    // 诊断: enabled only after operation success
+    EnableWindow(g_hBtnDiagnose, hasFile && isAmd && g_operationSucceeded && !g_running);
 
     // Select button
     EnableWindow(g_hBtnSelect, !g_running);
@@ -1070,6 +1129,10 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         return 0;
 
+    case WM_UPDATE_BUTTONS:
+        UpdateButtonStates();
+        return 0;
+
     case WM_DIAG_PROGRESS:
         if (lParam != 0) {
             DiagProgress* prog = (DiagProgress*)lParam;
@@ -1360,36 +1423,49 @@ static void HandleClient(SOCKET clientSocket) {
                                                 std::istreambuf_iterator<char>());
                         jsonFile.close();
 
-                        // Parse device info from JSON for UI display
-                        char cpuType[64] = {0};
-                        char cpuBrand[128] = {0};
-                        uint64_t ramSizeGB = 0;
-                        GetJsonString(jsonContent.c_str(), "cpuType", cpuType, sizeof(cpuType));
-                        GetJsonString(jsonContent.c_str(), "cpuBrand", cpuBrand, sizeof(cpuBrand));
-                        GetJsonUInt64(jsonContent.c_str(), "ramSizeGB", ramSizeGB);
+                        // Parse device config from JSON and update global config
+                        g_deviceConfig = ParseDeviceConfigFromJson(jsonContent.c_str());
 
                         // Build UI message with device info
                         wchar_t deviceInfoMsg[512];
                         wchar_t cpuTypeW[64], cpuBrandW[128];
-                        MultiByteToWideChar(CP_UTF8, 0, cpuType, -1, cpuTypeW, 64);
-                        MultiByteToWideChar(CP_UTF8, 0, cpuBrand, -1, cpuBrandW, 128);
+                        MultiByteToWideChar(CP_UTF8, 0, g_deviceConfig.cpuTypeStr, -1, cpuTypeW, 64);
+                        MultiByteToWideChar(CP_UTF8, 0, g_deviceConfig.cpuBrand, -1, cpuBrandW, 128);
 
-                        swprintf(deviceInfoMsg, 512,
-                            L"收到授权验证请求\r\n"
-                            L"CPU类型: %s\r\n"
-                            L"CPU型号: %s\r\n"
-                            L"内存大小: %llu GB\r\n",
-                            cpuTypeW, cpuBrandW, ramSizeGB);
+                        // Check if Intel CPU - show info message
+                        bool isIntel = (g_deviceConfig.cpuType == CpuType::Intel);
 
-                        // Post message to main window to display device info
+                        if (isIntel) {
+                            swprintf(deviceInfoMsg, 512,
+                                L"收到授权验证请求\r\n"
+                                L"CPU类型: %s\r\n"
+                                L"CPU型号: %s\r\n"
+                                L"内存大小: %llu GB\r\n"
+                                L"\r\n"
+                                L"⚠️ 注意: 检测到Intel CPU\r\n"
+                                L"此工具仅支持AMD平台，无法在Intel平台上使用。\r\n",
+                                cpuTypeW, cpuBrandW, g_deviceConfig.ramSizeGB);
+                        } else {
+                            swprintf(deviceInfoMsg, 512,
+                                L"收到授权验证请求\r\n"
+                                L"CPU类型: %s\r\n"
+                                L"CPU型号: %s\r\n"
+                                L"内存大小: %llu GB\r\n",
+                                cpuTypeW, cpuBrandW, g_deviceConfig.ramSizeGB);
+                        }
+
+                        // Post message to main window to display device info and update buttons
                         if (g_hWnd) {
                             wchar_t* msgCopy = new wchar_t[wcslen(deviceInfoMsg) + 1];
                             wcscpy(msgCopy, deviceInfoMsg);
                             PostMessageW(g_hWnd, WM_LICENSE_REQUEST, 0, (LPARAM)msgCopy);
+
+                            // Update button states based on new device config
+                            PostMessageW(g_hWnd, WM_UPDATE_BUTTONS, 0, 0);
                         }
 
-                        // Get expiration from license SDK
-                        int64_t expiration = GetLicenseExpiration(jsonContent.c_str());
+                        // Use cached expiration (SDK may not work from background thread)
+                        int64_t expiration = g_cachedExpirationTimestamp;
 
                         // Convert to network byte order
                         int64_t expirationNet = (int64_t)htonll((uint64_t)expiration);
@@ -1610,6 +1686,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
             MB_OK | MB_ICONERROR | MB_SYSTEMMODAL);
         return 1;
     }
+
+    // Cache expiration for socket handler (SDK may not work from background thread)
+    g_cachedExpirationTimestamp = expirationTimestamp;
 
     time_t now = time(nullptr);
     if (now >= expirationTimestamp) {
