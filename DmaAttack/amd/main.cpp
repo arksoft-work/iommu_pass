@@ -15,12 +15,13 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <iphlpapi.h>
 #include <Windows.h>
 
 #include "DMAReaper.h"
 #include "FileEncryption.h"
 #include "resource.h"
-#include "../sprotect_license_sdk/SProtectLicense.h"
+#include "../sprotect_license_sdk/SProtectWrapper.h"
 #include <shellapi.h>
 #include <CommCtrl.h>
 #include <commdlg.h>
@@ -51,6 +52,7 @@
 #define WM_LOG_MESSAGE      (WM_USER + 1)
 #define WM_OPERATION_DONE   (WM_USER + 2)
 #define WM_DIAG_PROGRESS    (WM_USER + 3)  // Diagnosis progress update
+#define WM_LICENSE_REQUEST  (WM_USER + 4)  // License request received
 
 // Operation result types
 #define OP_DETECT_SUCCESS   1
@@ -61,8 +63,8 @@
 #define OP_DIAGNOSE_FAILED  6
 #define OP_DIAGNOSE_CANCELLED 7
 
-static const wchar_t* APP_VERSION = L"1.1.0";
-static const wchar_t* APP_TITLE = L"HDC - 副机 (AMD) v1.1.0";
+static const wchar_t* APP_VERSION = L"1.2.0";
+static const wchar_t* APP_TITLE = L"HDC - 副机 (AMD) v1.2.0";
 static const wchar_t* CLASS_NAME = L"DMAReaperClass";
 
 //-----------------------------------------------------------------------------
@@ -1008,66 +1010,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
 
     case WM_COMMAND:
-        if (LOWORD(wParam) == IDC_BTN_SELECT && HIWORD(wParam) == BN_CLICKED) {
-            OPENFILENAMEW ofn = {0};
-            wchar_t szFile[MAX_PATH] = {0};
-
-            ofn.lStructSize = sizeof(ofn);
-            ofn.hwndOwner = hWnd;
-            ofn.lpstrFile = szFile;
-            ofn.nMaxFile = MAX_PATH;
-            ofn.lpstrFilter = L"主机文件 (*.info)\0*.info\0所有文件 (*.*)\0*.*\0";
-            ofn.nFilterIndex = 1;
-            ofn.lpstrTitle = L"选择主机文件";
-            ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
-
-            if (GetOpenFileNameW(&ofn)) {
-                g_deviceFilePath = szFile;
-                SetWindowTextW(g_hEditFile, szFile);
-
-                g_deviceConfig = LoadDeviceConfig(szFile);
-
-                if (g_deviceConfig.valid) {
-                    // Check CPU type - must be AMD, reject Intel and Unknown
-                    if (g_deviceConfig.cpuType == CpuType::Unknown) {
-                        MessageBoxW(hWnd, L"错误: 无法识别CPU类型!\n\n请使用最新版本的主机软件重新生成配置文件。", L"HDC - 副机", MB_OK | MB_ICONERROR);
-                        SetWindowTextW(g_hEditLog, L"错误: 无法识别CPU类型\r\n\r\n请使用最新版本的主机软件重新生成配置文件。\r\n");
-                        g_deviceConfig.valid = false;  // Mark as invalid
-                    } else if (g_deviceConfig.cpuType == CpuType::Intel) {
-                        MessageBoxW(hWnd, L"错误: 只支持AMD CPU!\n\n检测到Intel CPU，请使用amd+intel版本。", L"HDC - 副机", MB_OK | MB_ICONERROR);
-                        SetWindowTextW(g_hEditLog, L"错误: 只支持AMD CPU\r\n\r\n检测到Intel CPU，请使用amd+intel版本。\r\n");
-                    } else if (g_deviceConfig.ramSizeGB == 0) {
-                        MessageBoxW(hWnd, L"错误: 内存大小无效!\n\n请使用最新版本的主机软件重新生成配置文件。", L"HDC - 副机", MB_OK | MB_ICONERROR);
-                        SetWindowTextW(g_hEditLog, L"错误: 内存大小无效\r\n\r\n请使用最新版本的主机软件重新生成配置文件。\r\n");
-                        g_deviceConfig.valid = false;  // Mark as invalid
-                    } else {
-                        std::wostringstream ss;
-                        ss << L"文件已加载\r\n";
-                        ss << L"CPU: " << g_deviceConfig.cpuTypeStr << L"\r\n";
-                        ss << L"内存: " << g_deviceConfig.ramSizeGB << L" GB\r\n";
-                        if (!g_deviceConfig.memoryMap.empty()) {
-                            ss << L"内存区域: " << g_deviceConfig.memoryMap.size() << L" 个RAM范围\r\n";
-                        }
-
-                        if (g_deviceConfig.hasPciInfo()) {
-                            ss << L"地址: " << g_deviceConfig.bus
-                               << L":" << g_deviceConfig.device
-                               << L":" << g_deviceConfig.function << L"\r\n";
-                            ss << L"\r\n可以开始操作。\r\n";
-                        } else {
-                            ss << L"地址: 未检测\r\n";
-                            ss << L"\r\n请点击'检测可行性'按钮。\r\n";
-                        }
-                        SetWindowTextW(g_hEditLog, ss.str().c_str());
-                    }
-                } else {
-                    SetWindowTextW(g_hEditLog, L"文件加载失败\r\n");
-                }
-
-                UpdateButtonStates();
-            }
-        }
-        else if (LOWORD(wParam) == IDC_BTN_DETECT && HIWORD(wParam) == BN_CLICKED) {
+        if (LOWORD(wParam) == IDC_BTN_DETECT && HIWORD(wParam) == BN_CLICKED) {
             if (!g_running && g_deviceConfig.valid) {
                 // Check if PCI info already exists
                 if (g_deviceConfig.hasPciInfo()) {
@@ -1116,6 +1059,14 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             wchar_t* wstr = (wchar_t*)lParam;
             AppendLog(wstr);
             free(wstr);
+        }
+        return 0;
+
+    case WM_LICENSE_REQUEST:
+        if (lParam != 0) {
+            wchar_t* deviceInfo = (wchar_t*)lParam;
+            AppendLog(deviceInfo);
+            delete[] deviceInfo;
         }
         return 0;
 
@@ -1288,24 +1239,17 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         int h = HIWORD(lParam);
         int margin = 10;
         int btnH = 32;
-        int editH = 24;
-        int btnW = 120;
-
-        // File selection row
-        SetWindowPos(g_hEditFile, nullptr, margin, margin, w - margin*3 - btnW, editH, SWP_NOZORDER);
-        SetWindowPos(g_hBtnSelect, nullptr, w - margin - btnW, margin, btnW, btnH, SWP_NOZORDER);
 
         // Button row (3 buttons: 检测可行性, 开始操作, 诊断)
-        int startY = margin + editH + margin;
         int btnSpacing = 10;
         int btnAreaWidth = w - margin*2;
         int singleBtnW = (btnAreaWidth - btnSpacing*2) / 3;
-        SetWindowPos(g_hBtnDetect, nullptr, margin, startY, singleBtnW, btnH, SWP_NOZORDER);
-        SetWindowPos(g_hBtnStart, nullptr, margin + singleBtnW + btnSpacing, startY, singleBtnW, btnH, SWP_NOZORDER);
-        SetWindowPos(g_hBtnDiagnose, nullptr, margin + (singleBtnW + btnSpacing)*2, startY, singleBtnW, btnH, SWP_NOZORDER);
+        SetWindowPos(g_hBtnDetect, nullptr, margin, margin, singleBtnW, btnH, SWP_NOZORDER);
+        SetWindowPos(g_hBtnStart, nullptr, margin + singleBtnW + btnSpacing, margin, singleBtnW, btnH, SWP_NOZORDER);
+        SetWindowPos(g_hBtnDiagnose, nullptr, margin + (singleBtnW + btnSpacing)*2, margin, singleBtnW, btnH, SWP_NOZORDER);
 
         // Log edit box
-        int logY = startY + btnH + margin;
+        int logY = margin + btnH + margin;
         SetWindowPos(g_hEditLog, nullptr, margin, logY, w - margin*2, h - logY - margin, SWP_NOZORDER);
         return 0;
     }
@@ -1416,6 +1360,34 @@ static void HandleClient(SOCKET clientSocket) {
                                                 std::istreambuf_iterator<char>());
                         jsonFile.close();
 
+                        // Parse device info from JSON for UI display
+                        char cpuType[64] = {0};
+                        char cpuBrand[128] = {0};
+                        uint64_t ramSizeGB = 0;
+                        GetJsonString(jsonContent.c_str(), "cpuType", cpuType, sizeof(cpuType));
+                        GetJsonString(jsonContent.c_str(), "cpuBrand", cpuBrand, sizeof(cpuBrand));
+                        GetJsonUInt64(jsonContent.c_str(), "ramSizeGB", ramSizeGB);
+
+                        // Build UI message with device info
+                        wchar_t deviceInfoMsg[512];
+                        wchar_t cpuTypeW[64], cpuBrandW[128];
+                        MultiByteToWideChar(CP_UTF8, 0, cpuType, -1, cpuTypeW, 64);
+                        MultiByteToWideChar(CP_UTF8, 0, cpuBrand, -1, cpuBrandW, 128);
+
+                        swprintf(deviceInfoMsg, 512,
+                            L"收到授权验证请求\r\n"
+                            L"CPU类型: %s\r\n"
+                            L"CPU型号: %s\r\n"
+                            L"内存大小: %llu GB\r\n",
+                            cpuTypeW, cpuBrandW, ramSizeGB);
+
+                        // Post message to main window to display device info
+                        if (g_hWnd) {
+                            wchar_t* msgCopy = new wchar_t[wcslen(deviceInfoMsg) + 1];
+                            wcscpy(msgCopy, deviceInfoMsg);
+                            PostMessageW(g_hWnd, WM_LICENSE_REQUEST, 0, (LPARAM)msgCopy);
+                        }
+
                         // Get expiration from license SDK
                         int64_t expiration = GetLicenseExpiration(jsonContent.c_str());
 
@@ -1448,6 +1420,84 @@ static void HandleClient(SOCKET clientSocket) {
     }
 
     closesocket(clientSocket);
+}
+
+/**
+ * GetLocalIPAddresses - Get all local IPv4 addresses
+ * Returns formatted string with all active network IPs
+ */
+static std::wstring GetLocalIPAddresses() {
+    std::wstring result;
+
+    // Get adapter addresses
+    ULONG bufferSize = 15000;
+    PIP_ADAPTER_ADDRESSES pAddresses = nullptr;
+    ULONG retries = 0;
+    DWORD dwRetVal = 0;
+
+    do {
+        pAddresses = (IP_ADAPTER_ADDRESSES*)malloc(bufferSize);
+        if (pAddresses == nullptr) {
+            return L"未知";
+        }
+
+        dwRetVal = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                                       nullptr, pAddresses, &bufferSize);
+
+        if (dwRetVal == ERROR_BUFFER_OVERFLOW) {
+            free(pAddresses);
+            pAddresses = nullptr;
+        } else {
+            break;
+        }
+        retries++;
+    } while (dwRetVal == ERROR_BUFFER_OVERFLOW && retries < 3);
+
+    if (dwRetVal != NO_ERROR) {
+        if (pAddresses) free(pAddresses);
+        return L"未知";
+    }
+
+    // Iterate through adapters to find active IPv4 addresses
+    bool first = true;
+    PIP_ADAPTER_ADDRESSES pCurrAddresses = pAddresses;
+    while (pCurrAddresses) {
+        // Skip loopback and down interfaces
+        if (pCurrAddresses->IfType == IF_TYPE_SOFTWARE_LOOPBACK ||
+            pCurrAddresses->OperStatus != IfOperStatusUp) {
+            pCurrAddresses = pCurrAddresses->Next;
+            continue;
+        }
+
+        // Get unicast addresses
+        PIP_ADAPTER_UNICAST_ADDRESS pUnicast = pCurrAddresses->FirstUnicastAddress;
+        while (pUnicast) {
+            if (pUnicast->Address.lpSockaddr->sa_family == AF_INET) {
+                sockaddr_in* sa_in = (sockaddr_in*)pUnicast->Address.lpSockaddr;
+                char ipStr[INET_ADDRSTRLEN];
+                inet_ntop(AF_INET, &(sa_in->sin_addr), ipStr, INET_ADDRSTRLEN);
+
+                // Convert to wide string
+                wchar_t wideIP[INET_ADDRSTRLEN];
+                MultiByteToWideChar(CP_ACP, 0, ipStr, -1, wideIP, INET_ADDRSTRLEN);
+
+                if (!first) {
+                    result += L", ";
+                }
+                result += wideIP;
+                first = false;
+            }
+            pUnicast = pUnicast->Next;
+        }
+
+        pCurrAddresses = pCurrAddresses->Next;
+    }
+
+    if (pAddresses) {
+        free(pAddresses);
+    }
+
+    return result.empty() ? L"未知" : result;
 }
 
 static void SocketServerThread() {
@@ -1532,35 +1582,60 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     // Check license expiration on startup
     if (!InitializeLicense()) {
         MessageBoxW(nullptr,
-            L"授权验证失败\n\n无法初始化授权系统。\n\n系统将在5秒后关闭。",
+            L"===== 授权验证失败 =====\n\n"
+            L"错误: 无法初始化授权系统\n\n"
+            L"可能原因:\n"
+            L"  • 授权文件丢失或损坏\n"
+            L"  • 授权服务未正确安装\n"
+            L"  • 系统时间异常\n\n"
+            L"程序将退出。\n"
+            L"请联系管理员解决授权问题。",
             L"HDC - 副机 (AMD) - 授权错误",
             MB_OK | MB_ICONERROR | MB_SYSTEMMODAL);
-        Sleep(5000);
-        system("shutdown /s /t 0");
         return 1;
     }
 
     int64_t expirationTimestamp = GetExpirationTimestamp();
     if (expirationTimestamp <= 0) {
         MessageBoxW(nullptr,
-            L"授权验证失败\n\n无法获取授权有效期。\n\n系统将在5秒后关闭。",
+            L"===== 授权验证失败 =====\n\n"
+            L"错误: 无法获取授权有效期\n\n"
+            L"可能原因:\n"
+            L"  • 授权数据读取失败\n"
+            L"  • 授权格式不正确\n"
+            L"  • 授权已被篡改\n\n"
+            L"程序将退出。\n"
+            L"请联系管理员重新授权。",
             L"HDC - 副机 (AMD) - 授权错误",
             MB_OK | MB_ICONERROR | MB_SYSTEMMODAL);
-        Sleep(5000);
-        system("shutdown /s /t 0");
         return 1;
     }
 
     time_t now = time(nullptr);
     if (now >= expirationTimestamp) {
-        MessageBoxW(nullptr,
-            L"授权已过期\n\n您的授权已于之前过期。\n\n系统将在5秒后关闭。",
+        // Calculate expiration date for display
+        struct tm expiredTm;
+        localtime_s(&expiredTm, &expirationTimestamp);
+        wchar_t expiredDateStr[64];
+        wcsftime(expiredDateStr, 64, L"%Y年%m月%d日", &expiredTm);
+
+        wchar_t expiredMsg[256];
+        swprintf(expiredMsg, 256,
+            L"===== 授权已过期 =====\n\n"
+            L"您的授权已于 %s 过期。\n\n"
+            L"程序将退出。\n"
+            L"请联系管理员续期授权。",
+            expiredDateStr);
+
+        MessageBoxW(nullptr, expiredMsg,
             L"HDC - 副机 (AMD) - 授权过期",
             MB_OK | MB_ICONERROR | MB_SYSTEMMODAL);
-        Sleep(5000);
-        system("shutdown /s /t 0");
         return 1;
     }
+
+    // Calculate days remaining
+    int64_t secondsRemaining = expirationTimestamp - now;
+    int daysRemaining = (int)(secondsRemaining / 86400);
 
     WNDCLASSEX wc = {0};
     wc.cbSize = sizeof(wc);
@@ -1587,22 +1662,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
 
-    // File path edit box
-    g_hEditFile = CreateWindowEx(
-        WS_EX_CLIENTEDGE, L"EDIT", L"",
-        WS_CHILD | WS_VISIBLE | ES_READONLY | ES_AUTOHSCROLL,
-        0, 0, 0, 0, g_hWnd, (HMENU)IDC_EDIT_FILE, hInstance, nullptr
-    );
-    SendMessage(g_hEditFile, WM_SETFONT, (WPARAM)g_hFont, TRUE);
-
-    // Select button
-    g_hBtnSelect = CreateWindow(
-        L"BUTTON", L"选择主机文件",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        0, 0, 0, 0, g_hWnd, (HMENU)IDC_BTN_SELECT, hInstance, nullptr
-    );
-    SendMessage(g_hBtnSelect, WM_SETFONT, (WPARAM)g_hFont, TRUE);
-
     // 检测可行性 button (initially disabled)
     g_hBtnDetect = CreateWindow(
         L"BUTTON", L"检测可行性",
@@ -1627,9 +1686,35 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     );
     SendMessage(g_hBtnDiagnose, WM_SETFONT, (WPARAM)g_hFont, TRUE);
 
+    // Build initial log message with license info
+    struct tm expirationTm;
+    localtime_s(&expirationTm, &expirationTimestamp);
+    wchar_t expirationDateStr[64];
+    wcsftime(expirationDateStr, 64, L"%Y年%m月%d日", &expirationTm);
+
+    // Get local IP addresses
+    std::wstring localIPs = GetLocalIPAddresses();
+
+    wchar_t initialLogText[1024];
+    swprintf(initialLogText, 1024,
+        L"===== HDC 授权服务器 =====\r\n"
+        L"状态: 已启动\r\n"
+        L"本机IP: %s\r\n"
+        L"监听端口: %d\r\n"
+        L"\r\n"
+        L"授权信息:\r\n"
+        L"  有效期至: %s\r\n"
+        L"  剩余天数: %d 天\r\n"
+        L"\r\n"
+        L"等待主机连接...\r\n",
+        localIPs.c_str(),
+        SOCKET_PORT,
+        expirationDateStr,
+        daysRemaining);
+
     // Log edit box
     g_hEditLog = CreateWindowEx(
-        WS_EX_CLIENTEDGE, L"EDIT", L"请选择主机文件\r\n",
+        WS_EX_CLIENTEDGE, L"EDIT", initialLogText,
         WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
         0, 0, 0, 0, g_hWnd, (HMENU)IDC_EDIT_LOG, hInstance, nullptr
     );
