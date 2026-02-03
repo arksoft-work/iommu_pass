@@ -624,33 +624,7 @@ Application executes
 
 ## Changelog
 
-### HDC Tools Version History (amd, main_pc, log_viewer)
-
-| Version | Date | Changes |
-|---------|------|---------|
-| **1.0.8** | 2026-01-26 | Memory map support: main_pc reads physical RAM ranges from registry, diagnosis skips MMIO/reserved regions to prevent BSOD |
-| **1.0.7** | 2026-01-24 | Added IOTLB invalidation |
-| **1.0.6** | 2026-01-24 | Localized all UI messages to Chinese (removed English technical terms from display) |
-| **1.0.5** | 2026-01-24 | Fixed PCIe enumeration for non-English locales; log_viewer: added device.info support |
-| **1.0.4** | 2026-01-24 | Added backup PCI support: main_pc dropdown for device selection, amd fallback with prompt |
-| **1.0.3** | 2026-01-24 | Added INVALIDATE_DEVTAB_ENTRY command for reliable DTE cache invalidation |
-| **1.0.2** | 2026-01-24 | Fixed DTE invalidation to properly block DMA (Mode=4, root=0) |
-| **1.0.1** | 2026-01-24 | Expanded PCI device scan range (Bus 1-255) for 检测可行性 |
-| **1.0.0** | 2026-01-23 | Initial release with full feature set |
-
-#### 1.0.0 Features
-- AMD IOMMU bypass with identity-mapped page tables
-- Auto-detect DMA device (检测可行性)
-- Apply protection bypass (开始操作)
-- Memory diagnosis with progress bar (诊断)
-- Encrypted logs with timestamps (hdc.log)
-- Encrypted device config (device.info)
-- Win32 GUI with Chinese localization
-
-### Other Components Version History
-- **v2.1.0**: Network bypass critical fixes
-- **v2.0**: Enhanced proxy relay server
-- **v1.0**: Initial release (DMA, Kernel, Network tools)
+See [CHANGELOG.md](CHANGELOG.md) for detailed version history and all component updates.
 
 ---
 
@@ -673,6 +647,15 @@ This toolkit is provided for **authorized security research and testing only**. 
 ---
 
 ## 📋 Current Development Status
+
+### Recent Work Completed (2026-02-03)
+1. **Intel Project Network Transfer Integration**
+   - ✅ Updated Intel project to use network transfer (socket-based) like AMD
+   - ✅ Removed file-based device.info reading
+   - ✅ Integrated SProtect license SDK functionality
+   - ✅ Matched Intel project configuration to AMD for consistency
+   - ✅ Updated build configuration with proper library paths and dependencies
+   - ✅ Created separate CHANGELOG.md file
 
 ### Recent Work Completed (2026-01-21)
 1. **DmaAttack IOMMU Bypass Tools**
@@ -820,7 +803,7 @@ Then Claude can read the README for full details.
 
 ---
 
-*Last Updated: 2026-01-21*
+*Last Updated: 2026-02-03*
 *Project: VtdBypass Security Research Toolkit*
 *Classification: Authorized Security Research*
 *Status: Active Development - Red Team/Blue Team Evaluation*

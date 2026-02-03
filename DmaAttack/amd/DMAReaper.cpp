@@ -1414,6 +1414,86 @@ bool DMAReaper::ReadEventLogEntries(uint64_t mmioBase, std::vector<AMD_EVENT_LOG
 }
 
 //=============================================================================
+// Event Log Control
+//=============================================================================
+
+bool DMAReaper::DisableEventLog(uint64_t mmioBase) {
+    // Read current control register value
+    uint32_t controlReg;
+    try {
+        controlReg = ReadU32(mmioBase + AMD_IOMMU_MMIO::CONTROL);
+    } catch (...) {
+        LogVerbose("[-] Failed to read IOMMU control register\n");
+        return false;
+    }
+
+    LogVerbose("[*] Current Control Register: 0x%08X\n", controlReg);
+    LogVerbose("    EventLogEn: %d, EventIntEn: %d\n",
+               (controlReg & AMD_IOMMU_MMIO::CTRL::EventLogEn) ? 1 : 0,
+               (controlReg & AMD_IOMMU_MMIO::CTRL::EventIntEn) ? 1 : 0);
+
+    // Check if already disabled
+    if (!(controlReg & AMD_IOMMU_MMIO::CTRL::EventLogEn) &&
+        !(controlReg & AMD_IOMMU_MMIO::CTRL::EventIntEn)) {
+        LogVerbose("[*] Event logging already disabled\n");
+        return true;
+    }
+
+    // Per AMD IOMMU Spec 48882: First disable interrupts, then disable logging
+    // Step 1: Clear EventIntEn first to stop interrupts
+    uint32_t newControlReg = controlReg & ~AMD_IOMMU_MMIO::CTRL::EventIntEn;
+    if (!WriteU32(mmioBase + AMD_IOMMU_MMIO::CONTROL, newControlReg)) {
+        LogVerbose("[-] Failed to clear EventIntEn\n");
+        return false;
+    }
+
+    // Step 2: Clear EventLogEn to stop event logging
+    newControlReg &= ~AMD_IOMMU_MMIO::CTRL::EventLogEn;
+    LogVerbose("[*] Writing new Control Register: 0x%08X\n", newControlReg);
+
+    if (!WriteU32(mmioBase + AMD_IOMMU_MMIO::CONTROL, newControlReg)) {
+        LogVerbose("[-] Failed to write IOMMU control register\n");
+        return false;
+    }
+
+    // Step 3: Poll STATUS.EventLogRun until it reads 0
+    // Per spec: must wait for EventLogRun=0 before event log is fully stopped
+    const int MAX_POLL_ATTEMPTS = 100;
+    for (int i = 0; i < MAX_POLL_ATTEMPTS; i++) {
+        try {
+            uint32_t statusReg = ReadU32(mmioBase + AMD_IOMMU_MMIO::STATUS);
+            if (!(statusReg & AMD_IOMMU_MMIO::STAT::EventLogRun)) {
+                LogVerbose("[+] EventLogRun=0 after %d poll(s)\n", i + 1);
+                break;
+            }
+            if (i == MAX_POLL_ATTEMPTS - 1) {
+                LogVerbose("[-] Warning: EventLogRun still 1 after %d polls\n", MAX_POLL_ATTEMPTS);
+            }
+        } catch (...) {
+            LogVerbose("[-] Failed to read STATUS register during poll\n");
+            break;
+        }
+        Sleep(1);
+    }
+
+    // Verify the control register change took effect
+    try {
+        uint32_t verifyReg = ReadU32(mmioBase + AMD_IOMMU_MMIO::CONTROL);
+        if ((verifyReg & AMD_IOMMU_MMIO::CTRL::EventLogEn) ||
+            (verifyReg & AMD_IOMMU_MMIO::CTRL::EventIntEn)) {
+            LogVerbose("[-] Warning: Control register verification failed (read back: 0x%08X)\n", verifyReg);
+            return false;
+        }
+        LogVerbose("[+] Event logging disabled successfully (verified: 0x%08X)\n", verifyReg);
+    } catch (...) {
+        LogVerbose("[-] Failed to verify control register write\n");
+        return false;
+    }
+
+    return true;
+}
+
+//=============================================================================
 // Comprehensive Diagnostics
 //=============================================================================
 

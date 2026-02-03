@@ -92,6 +92,39 @@ namespace AMD_IOMMU_MMIO {
     constexpr uint32_t EVENT_LOG_BASE_LOW  = 0x10;
     constexpr uint32_t EVENT_LOG_BASE_HIGH = 0x14;
     constexpr uint32_t CONTROL             = 0x18;
+
+    // Control Register bit definitions (AMD IOMMU Spec 48882 Rev 3.10)
+    namespace CTRL {
+        constexpr uint32_t IommuEn      = (1 << 0);   // IOMMU Enable
+        constexpr uint32_t HtTunEn      = (1 << 1);   // HyperTransport Tunnel Enable
+        constexpr uint32_t EventLogEn   = (1 << 2);   // Event Log Enable
+        constexpr uint32_t EventIntEn   = (1 << 3);   // Event Log Interrupt Enable
+        constexpr uint32_t ComWaitIntEn = (1 << 4);   // Completion Wait Interrupt Enable
+        constexpr uint32_t InvTimeoutMask = (0x7 << 5); // Invalidation Timeout (bits 7:5)
+        constexpr uint32_t PassPW       = (1 << 8);   // Pass Posted Write
+        constexpr uint32_t ResPassPW    = (1 << 9);   // Response Pass Posted Write
+        constexpr uint32_t Coherent     = (1 << 10);  // Coherent Memory Access
+        constexpr uint32_t Isoc         = (1 << 11);  // Isochronous
+        constexpr uint32_t CmdBufEn     = (1 << 12);  // Command Buffer Enable
+        constexpr uint32_t PPRLogEn     = (1 << 13);  // PPR Log Enable
+        constexpr uint32_t PPRIntEn     = (1 << 14);  // PPR Interrupt Enable
+    }
+
+    // Status Register bit definitions (AMD IOMMU Spec 48882 Rev 3.10)
+    namespace STAT {
+        constexpr uint32_t EventOverflow  = (1 << 0);   // Event Log Overflow
+        constexpr uint32_t EventLogInt    = (1 << 1);   // Event Log Interrupt
+        constexpr uint32_t ComWaitInt     = (1 << 2);   // Completion Wait Interrupt
+        constexpr uint32_t EventLogRun    = (1 << 3);   // Event Log Running
+        constexpr uint32_t CmdBufRun      = (1 << 4);   // Command Buffer Running
+        constexpr uint32_t PPROverflow    = (1 << 5);   // PPR Log Overflow
+        constexpr uint32_t PPRInt         = (1 << 6);   // PPR Log Interrupt
+        constexpr uint32_t PPRLogRun      = (1 << 7);   // PPR Log Running
+        constexpr uint32_t GALogRun       = (1 << 8);   // Guest Virtual APIC Log Running
+        constexpr uint32_t GALogOverflow  = (1 << 9);   // Guest Virtual APIC Log Overflow
+        constexpr uint32_t GALogInt       = (1 << 10);  // Guest Virtual APIC Log Interrupt
+    }
+
     constexpr uint32_t EXCL_BASE_LOW       = 0x20;
     constexpr uint32_t EXCL_BASE_HIGH      = 0x24;
     constexpr uint32_t EXCL_RANGE_LIMIT    = 0x28;
@@ -301,6 +334,14 @@ public:
     // Runs all diagnostic checks and logs results to UI step by step
     // Returns DiagnosticResult with detailed status of all checks
     DiagnosticResult RunDiagnostics(uint64_t mmioBase, uint16_t deviceId);
+
+    //-------------------------------------------------------------------------
+    // Event Log Control
+    //-------------------------------------------------------------------------
+    // Disable event logging to memory and event interrupts
+    // Per AMD IOMMU Spec 48882: clears EventLogEn and EventIntEn bits
+    // Events will be discarded, but hardware event registers still capture info
+    bool DisableEventLog(uint64_t mmioBase);
 
     //-------------------------------------------------------------------------
     // Memory Access (public for diagnostics)
