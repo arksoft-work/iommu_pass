@@ -3,24 +3,32 @@
  * @brief DMAReaper - Intel VT-d Bypass Tool (Win32 UI)
  *
  * Flow:
- * 1. Select device.info file (contains CPU type and RAM size)
+ * 1. Start socket server to receive device.info from main_pc
  * 2. Click "检测可行性" to auto-detect DMA device PCI bus number
- * 3. If successful, save PCI info to device.info and enable start button
+ * 3. If successful, enable start button
  * 4. Click "开始操作" to apply IOMMU bypass
  */
 
 #pragma execution_character_set("utf-8")
 
+// IMPORTANT: winsock2.h must be included before Windows.h to avoid conflicts
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <Windows.h>
+
 #include "DMAReaper.h"
 #include "FileEncryption.h"
 #include "resource.h"
-#include <Windows.h>
+#include "../sprotect_license_sdk/SProtectWrapper.h"
 #include <shellapi.h>
 #include <CommCtrl.h>
 #include <commdlg.h>
 #include <shlobj.h>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -29,20 +37,22 @@
 #include <mutex>
 
 #pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "iphlpapi.lib")
 
 //-----------------------------------------------------------------------------
 // Constants
 //-----------------------------------------------------------------------------
 
-#define IDC_BTN_SELECT      1001
-#define IDC_EDIT_FILE       1002
-#define IDC_BTN_DETECT      1003  // 检测可行性 (auto-detect)
-#define IDC_BTN_START       1004  // 开始操作
-#define IDC_BTN_DIAGNOSE    1005  // 诊断
-#define IDC_EDIT_LOG        1006
+#define IDC_BTN_DETECT      1001  // 检测可行性 (auto-detect)
+#define IDC_BTN_START       1002  // 开始操作
+#define IDC_BTN_DIAGNOSE    1003  // 诊断
+#define IDC_EDIT_LOG        1004
 #define WM_LOG_MESSAGE      (WM_USER + 1)
 #define WM_OPERATION_DONE   (WM_USER + 2)
 #define WM_DIAG_PROGRESS    (WM_USER + 3)  // Diagnosis progress update
+#define WM_LICENSE_REQUEST  (WM_USER + 4)  // License request received
+#define WM_UPDATE_BUTTONS   (WM_USER + 5)  // Update button states
 
 // Operation result types
 #define OP_DETECT_SUCCESS   1
@@ -53,17 +63,30 @@
 #define OP_DIAGNOSE_FAILED  6
 #define OP_DIAGNOSE_CANCELLED 7
 
-static const wchar_t* APP_VERSION = L"1.1.0";
-static const wchar_t* APP_TITLE = L"HDC - 副机 (Intel) v1.1.0";
+static const wchar_t* APP_VERSION = L"1.2.0";
+static const wchar_t* APP_TITLE = L"HDC - 副机 (Intel) v1.2.0";
 static const wchar_t* CLASS_NAME = L"DMAReaperClass";
+
+//-----------------------------------------------------------------------------
+// Socket Protocol
+//-----------------------------------------------------------------------------
+
+#define SOCKET_PORT 23762
+#define MSG_TYPE_PING         0x01
+#define MSG_TYPE_DEVICE_INFO  0x02
+#define MSG_TYPE_EXPIRATION   0x03
+#define MSG_TYPE_ERROR        0x04
+
+struct SocketMessage {
+    uint32_t type;
+    uint32_t length;
+};
 
 //-----------------------------------------------------------------------------
 // Globals
 //-----------------------------------------------------------------------------
 
 static HWND g_hWnd = nullptr;
-static HWND g_hBtnSelect = nullptr;
-static HWND g_hEditFile = nullptr;
 static HWND g_hBtnDetect = nullptr;
 static HWND g_hBtnStart = nullptr;
 static HWND g_hBtnDiagnose = nullptr;
@@ -72,7 +95,6 @@ static HFONT g_hFont = nullptr;
 static std::string g_logBuffer;
 static std::mutex g_logMutex;
 static bool g_running = false;
-static std::wstring g_deviceFilePath;
 
 // Diagnosis progress dialog
 static HWND g_hDiagDialog = nullptr;
@@ -87,6 +109,14 @@ static bool g_detectCancelled = false;
 
 // Auto-detect result (stored for saving to device.info)
 static DMAReaper::AutoDetectResult g_detectResult;
+
+// Socket server
+static SOCKET g_listenSocket = INVALID_SOCKET;
+static std::thread g_serverThread;
+static bool g_serverRunning = false;
+
+// Cached expiration timestamp (retrieved at startup, used by socket handler)
+static int64_t g_cachedExpirationTimestamp = 0;
 
 //-----------------------------------------------------------------------------
 // Device Config
@@ -195,37 +225,19 @@ static bool GetJsonString(const char* json, const char* key, char* value, size_t
     return true;
 }
 
-static DeviceConfig LoadDeviceConfig(const wchar_t* path) {
+/**
+ * ParseDeviceConfigFromJson - Parse device config from JSON string
+ * Used when receiving device.info via socket
+ */
+static DeviceConfig ParseDeviceConfigFromJson(const char* json) {
     DeviceConfig config;
-
-    wchar_t tempPath[MAX_PATH];
-    GetTempPathW(MAX_PATH, tempPath);
-    wcscat_s(tempPath, L"device_temp.json");
-
-    FileEncryption enc;
-    if (!enc.DecryptFile(path, tempPath)) {
-        return config;
-    }
-
-    std::ifstream file(tempPath);
-    if (!file.is_open()) {
-        DeleteFileW(tempPath);
-        return config;
-    }
-
-    std::string content((std::istreambuf_iterator<char>(file)),
-                        std::istreambuf_iterator<char>());
-    file.close();
-    DeleteFileW(tempPath);
-
-    const char* json = content.c_str();
 
     // Parse primary PCI device information (may be 255 if not detected yet)
     GetJsonInt(json, "bus", config.bus);
     GetJsonInt(json, "device", config.device);
     GetJsonInt(json, "function", config.function);
 
-    // Parse backup PCI device information (user-selected, may be 255 if not set)
+    // Parse backup PCI device information
     GetJsonInt(json, "backupBus", config.backupBus);
     GetJsonInt(json, "backupDevice", config.backupDevice);
     GetJsonInt(json, "backupFunction", config.backupFunction);
@@ -245,7 +257,7 @@ static DeviceConfig LoadDeviceConfig(const wchar_t* path) {
         config.cpuType = CpuType::Unknown;
     }
 
-    // Parse physical memory map: "start1-end1,start2-end2,..."
+    // Parse physical memory map
     char memMapBuf[4096] = {0};
     if (GetJsonString(json, "memoryMap", memMapBuf, sizeof(memMapBuf))) {
         config.memoryMapRaw = memMapBuf;
@@ -260,55 +272,12 @@ static DeviceConfig LoadDeviceConfig(const wchar_t* path) {
                 }
             }
             if (*p == ',') p++;
-            else if (*p && *p != ',') break;  // Malformed, stop
+            else if (*p && *p != ',') break;
         }
     }
 
     config.valid = true;
     return config;
-}
-
-//-----------------------------------------------------------------------------
-// Save updated device.info with PCI info
-//-----------------------------------------------------------------------------
-
-static bool SaveDeviceConfig(const wchar_t* path, const DeviceConfig& config) {
-    // Build JSON
-    std::ostringstream ss;
-    ss << "{\n";
-    ss << "  \"cpuType\": \"" << config.cpuTypeStr << "\",\n";
-    ss << "  \"cpuBrand\": \"" << config.cpuBrand << "\",\n";
-    ss << "  \"ramSizeGB\": " << config.ramSizeGB << ",\n";
-    ss << "  \"ramSizeBytes\": " << config.ramSizeBytes << ",\n";
-    ss << "  \"bus\": " << config.bus << ",\n";
-    ss << "  \"device\": " << config.device << ",\n";
-    ss << "  \"function\": " << config.function << ",\n";
-    ss << "  \"backupBus\": " << config.backupBus << ",\n";
-    ss << "  \"backupDevice\": " << config.backupDevice << ",\n";
-    ss << "  \"backupFunction\": " << config.backupFunction << ",\n";
-    ss << "  \"memoryMap\": \"" << config.memoryMapRaw << "\"\n";
-    ss << "}\n";
-
-    std::string json = ss.str();
-
-    // Write to temp file
-    wchar_t tempPath[MAX_PATH];
-    GetTempPathW(MAX_PATH, tempPath);
-    wcscat_s(tempPath, L"device_temp_save.json");
-
-    HANDLE h = CreateFileW(tempPath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-
-    DWORD written;
-    WriteFile(h, json.c_str(), (DWORD)json.size(), &written, nullptr);
-    CloseHandle(h);
-
-    // Encrypt to final path
-    FileEncryption enc;
-    bool ok = enc.EncryptFile(tempPath, path);
-    DeleteFileW(tempPath);
-
-    return ok;
 }
 
 //-----------------------------------------------------------------------------
@@ -437,21 +406,18 @@ static void OpenFileExplorerToLog() {
 //-----------------------------------------------------------------------------
 
 static void UpdateButtonStates() {
-    bool hasFile = g_deviceConfig.valid;
+    bool hasDeviceInfo = g_deviceConfig.valid;
     bool hasPci = g_deviceConfig.hasPciInfo();
     bool isIntel = (g_deviceConfig.cpuType == CpuType::Intel);
 
-    // 检测可行性: enabled if file loaded and Intel CPU
-    EnableWindow(g_hBtnDetect, hasFile && isIntel && !g_running);
+    // 检测可行性: enabled if device info received and Intel CPU
+    EnableWindow(g_hBtnDetect, hasDeviceInfo && isIntel && !g_running);
 
-    // 开始操作: enabled if file loaded, Intel CPU, and PCI info valid
-    EnableWindow(g_hBtnStart, hasFile && isIntel && hasPci && !g_running);
+    // 开始操作: enabled after detection success (hasPci means detection succeeded)
+    EnableWindow(g_hBtnStart, hasDeviceInfo && isIntel && hasPci && !g_running);
 
-    // 诊断: enabled after file loaded with valid PCI info
-    EnableWindow(g_hBtnDiagnose, hasFile && isIntel && hasPci && !g_running);
-
-    // Select button
-    EnableWindow(g_hBtnSelect, !g_running);
+    // 诊断: enabled only after operation success
+    EnableWindow(g_hBtnDiagnose, hasDeviceInfo && isIntel && g_operationSucceeded && !g_running);
 }
 
 //-----------------------------------------------------------------------------
@@ -484,7 +450,6 @@ static void DetectWorkerThread() {
     config.ramSizeGB = g_deviceConfig.ramSizeGB;
     reaper.SetConfig(config);
     reaper.SetLogCallback(OnLogMessage, nullptr);
-    // reaper.OpenLogFile("debug.log");
 
     if (!reaper.Initialize("fpga", nullptr)) {
         LogToFile("[-] ERROR: Failed to connect to DMA device\n");
@@ -621,7 +586,6 @@ static void StartWorkerThread() {
     config.ramSizeGB = g_deviceConfig.ramSizeGB;
     reaper.SetConfig(config);
     reaper.SetLogCallback(OnLogMessage, nullptr);
-    // reaper.OpenLogFile("debug.log");
 
     if (!reaper.Initialize("fpga", nullptr)) {
         LogToFile("[-] ERROR: Failed to connect to DMA device\n");
@@ -822,7 +786,6 @@ static void DiagnoseWorkerThread() {
     config.ramSizeGB = g_deviceConfig.ramSizeGB;
     reaper.SetConfig(config);
     reaper.SetLogCallback(OnLogMessage, nullptr);
-    // reaper.OpenLogFile("debug.log");
 
     if (!reaper.Initialize("fpga", nullptr)) {
         LogToFile("[-] ERROR: Failed to connect to DMA device\n");
@@ -983,66 +946,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
 
     case WM_COMMAND:
-        if (LOWORD(wParam) == IDC_BTN_SELECT && HIWORD(wParam) == BN_CLICKED) {
-            OPENFILENAMEW ofn = {0};
-            wchar_t szFile[MAX_PATH] = {0};
-
-            ofn.lStructSize = sizeof(ofn);
-            ofn.hwndOwner = hWnd;
-            ofn.lpstrFile = szFile;
-            ofn.nMaxFile = MAX_PATH;
-            ofn.lpstrFilter = L"主机文件 (*.info)\0*.info\0所有文件 (*.*)\0*.*\0";
-            ofn.nFilterIndex = 1;
-            ofn.lpstrTitle = L"选择主机文件";
-            ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
-
-            if (GetOpenFileNameW(&ofn)) {
-                g_deviceFilePath = szFile;
-                SetWindowTextW(g_hEditFile, szFile);
-
-                g_deviceConfig = LoadDeviceConfig(szFile);
-
-                if (g_deviceConfig.valid) {
-                    // Check CPU type - must be Intel, reject AMD and Unknown
-                    if (g_deviceConfig.cpuType == CpuType::Unknown) {
-                        MessageBoxW(hWnd, L"错误: 无法识别CPU类型!\n\n请使用最新版本的主机软件重新生成配置文件。", L"HDC - 副机", MB_OK | MB_ICONERROR);
-                        SetWindowTextW(g_hEditLog, L"错误: 无法识别CPU类型\r\n\r\n请使用最新版本的主机软件重新生成配置文件。\r\n");
-                        g_deviceConfig.valid = false;  // Mark as invalid
-                    } else if (g_deviceConfig.cpuType == CpuType::AMD) {
-                        MessageBoxW(hWnd, L"错误: 只支持Intel CPU!\n\n检测到AMD CPU，请使用AMD版本。", L"HDC - 副机", MB_OK | MB_ICONERROR);
-                        SetWindowTextW(g_hEditLog, L"错误: 只支持Intel CPU\r\n\r\n检测到AMD CPU，请使用AMD版本。\r\n");
-                    } else if (g_deviceConfig.ramSizeGB == 0) {
-                        MessageBoxW(hWnd, L"错误: 内存大小无效!\n\n请使用最新版本的主机软件重新生成配置文件。", L"HDC - 副机", MB_OK | MB_ICONERROR);
-                        SetWindowTextW(g_hEditLog, L"错误: 内存大小无效\r\n\r\n请使用最新版本的主机软件重新生成配置文件。\r\n");
-                        g_deviceConfig.valid = false;  // Mark as invalid
-                    } else {
-                        std::wostringstream ss;
-                        ss << L"文件已加载\r\n";
-                        ss << L"CPU: " << g_deviceConfig.cpuTypeStr << L"\r\n";
-                        ss << L"内存: " << g_deviceConfig.ramSizeGB << L" GB\r\n";
-                        if (!g_deviceConfig.memoryMap.empty()) {
-                            ss << L"内存区域: " << g_deviceConfig.memoryMap.size() << L" 个RAM范围\r\n";
-                        }
-
-                        if (g_deviceConfig.hasPciInfo()) {
-                            ss << L"地址: " << g_deviceConfig.bus
-                               << L":" << g_deviceConfig.device
-                               << L":" << g_deviceConfig.function << L"\r\n";
-                            ss << L"\r\n可以开始操作。\r\n";
-                        } else {
-                            ss << L"地址: 未检测\r\n";
-                            ss << L"\r\n请点击'检测可行性'按钮。\r\n";
-                        }
-                        SetWindowTextW(g_hEditLog, ss.str().c_str());
-                    }
-                } else {
-                    SetWindowTextW(g_hEditLog, L"文件加载失败\r\n");
-                }
-
-                UpdateButtonStates();
-            }
-        }
-        else if (LOWORD(wParam) == IDC_BTN_DETECT && HIWORD(wParam) == BN_CLICKED) {
+        if (LOWORD(wParam) == IDC_BTN_DETECT && HIWORD(wParam) == BN_CLICKED) {
             if (!g_running && g_deviceConfig.valid) {
                 // Check if PCI info already exists
                 if (g_deviceConfig.hasPciInfo()) {
@@ -1094,6 +998,18 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         return 0;
 
+    case WM_LICENSE_REQUEST:
+        if (lParam != 0) {
+            wchar_t* deviceInfo = (wchar_t*)lParam;
+            AppendLog(deviceInfo);
+            delete[] deviceInfo;
+        }
+        return 0;
+
+    case WM_UPDATE_BUTTONS:
+        UpdateButtonStates();
+        return 0;
+
     case WM_DIAG_PROGRESS:
         if (lParam != 0) {
             DiagProgress* prog = (DiagProgress*)lParam;
@@ -1117,12 +1033,12 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         switch (wParam) {
         case OP_DETECT_SUCCESS:
-            // Save PCI info to device.info
+            // Save PCI info to config
             g_deviceConfig.bus = g_detectResult.bus;
             g_deviceConfig.device = g_detectResult.device;
             g_deviceConfig.function = g_detectResult.function;
 
-            if (SaveDeviceConfig(g_deviceFilePath.c_str(), g_deviceConfig)) {
+            {
                 // lParam: 0 = fast path (FPGA self-reported, no restart needed)
                 //         1 = scan path (DTE modified, needs restart)
                 bool needsRestart = (lParam != 0);
@@ -1146,9 +1062,9 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                    << L":" << g_deviceConfig.device
                    << L":" << g_deviceConfig.function << L"\r\n";
                 if (needsRestart) {
-                    ss << L"\r\n配置已保存。请重启主机回到Windows桌面后继续操作。\r\n";
+                    ss << L"\r\n请重启主机回到Windows桌面后继续操作。\r\n";
                 } else {
-                    ss << L"\r\n配置已保存。可以直接点击'开始操作'。\r\n";
+                    ss << L"\r\n可以直接点击'开始操作'。\r\n";
                 }
                 SetWindowTextW(g_hEditLog, ss.str().c_str());
             }
@@ -1157,13 +1073,6 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         case OP_DETECT_FAILED:
             // Check if backup PCI info is available
             if (g_deviceConfig.hasBackupPciInfo()) {
-                int result = MessageBoxW(hWnd,
-                    L"检测可行性失败。\n\n"
-                    L"是否使用备用信息继续操作？\n\n"
-                    L"备用地址: %d:%d:%d",
-                    L"HDC - 副机",
-                    MB_YESNO | MB_ICONQUESTION);
-
                 // Show proper message with backup info
                 wchar_t msg[256];
                 swprintf(msg, 256,
@@ -1174,7 +1083,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                     g_deviceConfig.backupDevice,
                     g_deviceConfig.backupFunction);
 
-                result = MessageBoxW(hWnd, msg, L"HDC - 副机", MB_YESNO | MB_ICONQUESTION);
+                int result = MessageBoxW(hWnd, msg, L"HDC - 副机", MB_YESNO | MB_ICONQUESTION);
 
                 if (result == IDYES) {
                     // Use backup PCI info
@@ -1209,23 +1118,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case OP_START_SUCCESS:
             g_operationSucceeded = true;
-
-            // If we used backup PCI info, save it to device.info as primary
-            if (g_deviceConfig.usingBackup) {
-                if (SaveDeviceConfig(g_deviceFilePath.c_str(), g_deviceConfig)) {
-                    MessageBoxW(hWnd,
-                        L"操作成功!\n\n备用PCI信息已保存为主要配置。",
-                        L"HDC - 副机",
-                        MB_OK | MB_ICONINFORMATION);
-                } else {
-                    MessageBoxW(hWnd,
-                        L"操作成功!\n\n(警告: 无法保存配置文件)",
-                        L"HDC - 副机",
-                        MB_OK | MB_ICONWARNING);
-                }
-            } else {
-                MessageBoxW(hWnd, L"操作成功!", L"HDC - 副机", MB_OK | MB_ICONINFORMATION);
-            }
+            MessageBoxW(hWnd, L"操作成功!", L"HDC - 副机", MB_OK | MB_ICONINFORMATION);
             break;
 
         case OP_START_FAILED:
@@ -1263,24 +1156,17 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         int h = HIWORD(lParam);
         int margin = 10;
         int btnH = 32;
-        int editH = 24;
-        int btnW = 120;
-
-        // File selection row
-        SetWindowPos(g_hEditFile, nullptr, margin, margin, w - margin*3 - btnW, editH, SWP_NOZORDER);
-        SetWindowPos(g_hBtnSelect, nullptr, w - margin - btnW, margin, btnW, btnH, SWP_NOZORDER);
 
         // Button row (3 buttons: 检测可行性, 开始操作, 诊断)
-        int startY = margin + editH + margin;
         int btnSpacing = 10;
         int btnAreaWidth = w - margin*2;
         int singleBtnW = (btnAreaWidth - btnSpacing*2) / 3;
-        SetWindowPos(g_hBtnDetect, nullptr, margin, startY, singleBtnW, btnH, SWP_NOZORDER);
-        SetWindowPos(g_hBtnStart, nullptr, margin + singleBtnW + btnSpacing, startY, singleBtnW, btnH, SWP_NOZORDER);
-        SetWindowPos(g_hBtnDiagnose, nullptr, margin + (singleBtnW + btnSpacing)*2, startY, singleBtnW, btnH, SWP_NOZORDER);
+        SetWindowPos(g_hBtnDetect, nullptr, margin, margin, singleBtnW, btnH, SWP_NOZORDER);
+        SetWindowPos(g_hBtnStart, nullptr, margin + singleBtnW + btnSpacing, margin, singleBtnW, btnH, SWP_NOZORDER);
+        SetWindowPos(g_hBtnDiagnose, nullptr, margin + (singleBtnW + btnSpacing)*2, margin, singleBtnW, btnH, SWP_NOZORDER);
 
         // Log edit box
-        int logY = startY + btnH + margin;
+        int logY = margin + btnH + margin;
         SetWindowPos(g_hEditLog, nullptr, margin, logY, w - margin*2, h - logY - margin, SWP_NOZORDER);
         return 0;
     }
@@ -1296,6 +1182,311 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
 }
 
 //-----------------------------------------------------------------------------
+// Socket Server Functions
+//-----------------------------------------------------------------------------
+
+static bool SendSocketMessage(SOCKET sock, uint32_t type, const void* data, uint32_t length) {
+    SocketMessage header;
+    header.type = htonl(type);
+    header.length = htonl(length);
+
+    // Send header
+    int sent = send(sock, (const char*)&header, sizeof(header), 0);
+    if (sent != sizeof(header)) return false;
+
+    // Send data if any
+    if (length > 0 && data) {
+        sent = send(sock, (const char*)data, length, 0);
+        if (sent != (int)length) return false;
+    }
+
+    return true;
+}
+
+static bool ReceiveSocketMessage(SOCKET sock, uint32_t& type, std::vector<uint8_t>& data) {
+    SocketMessage header;
+
+    // Receive header
+    int received = recv(sock, (char*)&header, sizeof(header), MSG_WAITALL);
+    if (received != sizeof(header)) return false;
+
+    type = ntohl(header.type);
+    uint32_t length = ntohl(header.length);
+
+    // Receive data if any
+    if (length > 0) {
+        data.resize(length);
+        received = recv(sock, (char*)data.data(), length, MSG_WAITALL);
+        if (received != (int)length) return false;
+    } else {
+        data.clear();
+    }
+
+    return true;
+}
+
+static void HandleClient(SOCKET clientSocket) {
+    while (true) {
+        uint32_t msgType = 0;
+        std::vector<uint8_t> msgData;
+
+        if (!ReceiveSocketMessage(clientSocket, msgType, msgData)) {
+            break;  // Connection closed or error
+        }
+
+        if (msgType == MSG_TYPE_PING) {
+            // Respond to ping
+            SendSocketMessage(clientSocket, MSG_TYPE_PING, nullptr, 0);
+        }
+        else if (msgType == MSG_TYPE_DEVICE_INFO) {
+            // Decrypt the device.info data
+            wchar_t tempPath[MAX_PATH];
+            GetTempPathW(MAX_PATH, tempPath);
+            wcscat_s(tempPath, L"device_temp_received.info");
+
+            // Write encrypted data to temp file
+            std::ofstream outFile(tempPath, std::ios::binary);
+            if (outFile.is_open()) {
+                outFile.write((const char*)msgData.data(), msgData.size());
+                outFile.close();
+
+                // Decrypt the file
+                wchar_t decryptedPath[MAX_PATH];
+                GetTempPathW(MAX_PATH, decryptedPath);
+                wcscat_s(decryptedPath, L"device_temp_decrypted.json");
+
+                FileEncryption enc;
+                if (enc.DecryptFile(tempPath, decryptedPath)) {
+                    // Read decrypted JSON
+                    std::ifstream jsonFile(decryptedPath);
+                    if (jsonFile.is_open()) {
+                        std::string jsonContent((std::istreambuf_iterator<char>(jsonFile)),
+                                                std::istreambuf_iterator<char>());
+                        jsonFile.close();
+
+                        // Parse device config from JSON and update global config
+                        g_deviceConfig = ParseDeviceConfigFromJson(jsonContent.c_str());
+
+                        // Build UI message with device info
+                        wchar_t deviceInfoMsg[512];
+                        wchar_t cpuTypeW[64], cpuBrandW[128];
+                        MultiByteToWideChar(CP_UTF8, 0, g_deviceConfig.cpuTypeStr, -1, cpuTypeW, 64);
+                        MultiByteToWideChar(CP_UTF8, 0, g_deviceConfig.cpuBrand, -1, cpuBrandW, 128);
+
+                        // Check if AMD CPU - show info message
+                        bool isAmd = (g_deviceConfig.cpuType == CpuType::AMD);
+
+                        if (isAmd) {
+                            swprintf(deviceInfoMsg, 512,
+                                L"收到授权验证请求\r\n"
+                                L"CPU类型: %s\r\n"
+                                L"CPU型号: %s\r\n"
+                                L"内存大小: %llu GB\r\n"
+                                L"\r\n"
+                                L"⚠️ 注意: 检测到AMD CPU\r\n"
+                                L"此工具仅支持Intel平台，无法在AMD平台上使用。\r\n",
+                                cpuTypeW, cpuBrandW, g_deviceConfig.ramSizeGB);
+                        } else {
+                            swprintf(deviceInfoMsg, 512,
+                                L"收到授权验证请求\r\n"
+                                L"CPU类型: %s\r\n"
+                                L"CPU型号: %s\r\n"
+                                L"内存大小: %llu GB\r\n",
+                                cpuTypeW, cpuBrandW, g_deviceConfig.ramSizeGB);
+                        }
+
+                        // Post message to main window to display device info and update buttons
+                        if (g_hWnd) {
+                            wchar_t* msgCopy = new wchar_t[wcslen(deviceInfoMsg) + 1];
+                            wcscpy(msgCopy, deviceInfoMsg);
+                            PostMessageW(g_hWnd, WM_LICENSE_REQUEST, 0, (LPARAM)msgCopy);
+
+                            // Update button states based on new device config
+                            PostMessageW(g_hWnd, WM_UPDATE_BUTTONS, 0, 0);
+                        }
+
+                        // Use cached expiration (SDK may not work from background thread)
+                        int64_t expiration = g_cachedExpirationTimestamp;
+
+                        // Convert to network byte order
+                        int64_t expirationNet = (int64_t)htonll((uint64_t)expiration);
+
+                        // Send expiration response
+                        SendSocketMessage(clientSocket, MSG_TYPE_EXPIRATION, &expirationNet, sizeof(expirationNet));
+
+                        // Clean up temp files
+                        DeleteFileW(decryptedPath);
+                    } else {
+                        // Error reading decrypted file
+                        const char* errorMsg = "Failed to read decrypted device.info";
+                        SendSocketMessage(clientSocket, MSG_TYPE_ERROR, errorMsg, (uint32_t)strlen(errorMsg));
+                    }
+                } else {
+                    // Error decrypting
+                    const char* errorMsg = "Failed to decrypt device.info";
+                    SendSocketMessage(clientSocket, MSG_TYPE_ERROR, errorMsg, (uint32_t)strlen(errorMsg));
+                }
+
+                DeleteFileW(tempPath);
+            } else {
+                // Error writing temp file
+                const char* errorMsg = "Failed to write temp file";
+                SendSocketMessage(clientSocket, MSG_TYPE_ERROR, errorMsg, (uint32_t)strlen(errorMsg));
+            }
+        }
+    }
+
+    closesocket(clientSocket);
+}
+
+/**
+ * GetLocalIPAddresses - Get all local IPv4 addresses
+ * Returns formatted string with all active network IPs
+ */
+static std::wstring GetLocalIPAddresses() {
+    std::wstring result;
+
+    // Get adapter addresses
+    ULONG bufferSize = 15000;
+    PIP_ADAPTER_ADDRESSES pAddresses = nullptr;
+    ULONG retries = 0;
+    DWORD dwRetVal = 0;
+
+    do {
+        pAddresses = (IP_ADAPTER_ADDRESSES*)malloc(bufferSize);
+        if (pAddresses == nullptr) {
+            return L"未知";
+        }
+
+        dwRetVal = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                                       nullptr, pAddresses, &bufferSize);
+
+        if (dwRetVal == ERROR_BUFFER_OVERFLOW) {
+            free(pAddresses);
+            pAddresses = nullptr;
+        } else {
+            break;
+        }
+        retries++;
+    } while (dwRetVal == ERROR_BUFFER_OVERFLOW && retries < 3);
+
+    if (dwRetVal != NO_ERROR) {
+        if (pAddresses) free(pAddresses);
+        return L"未知";
+    }
+
+    // Iterate through adapters to find active IPv4 addresses
+    bool first = true;
+    PIP_ADAPTER_ADDRESSES pCurrAddresses = pAddresses;
+    while (pCurrAddresses) {
+        // Skip loopback and down interfaces
+        if (pCurrAddresses->IfType == IF_TYPE_SOFTWARE_LOOPBACK ||
+            pCurrAddresses->OperStatus != IfOperStatusUp) {
+            pCurrAddresses = pCurrAddresses->Next;
+            continue;
+        }
+
+        // Get unicast addresses
+        PIP_ADAPTER_UNICAST_ADDRESS pUnicast = pCurrAddresses->FirstUnicastAddress;
+        while (pUnicast) {
+            if (pUnicast->Address.lpSockaddr->sa_family == AF_INET) {
+                sockaddr_in* sa_in = (sockaddr_in*)pUnicast->Address.lpSockaddr;
+                char ipStr[INET_ADDRSTRLEN];
+                inet_ntop(AF_INET, &(sa_in->sin_addr), ipStr, INET_ADDRSTRLEN);
+
+                // Convert to wide string
+                wchar_t wideIP[INET_ADDRSTRLEN];
+                MultiByteToWideChar(CP_ACP, 0, ipStr, -1, wideIP, INET_ADDRSTRLEN);
+
+                if (!first) {
+                    result += L", ";
+                }
+                result += wideIP;
+                first = false;
+            }
+            pUnicast = pUnicast->Next;
+        }
+
+        pCurrAddresses = pCurrAddresses->Next;
+    }
+
+    if (pAddresses) {
+        free(pAddresses);
+    }
+
+    return result.empty() ? L"未知" : result;
+}
+
+static void SocketServerThread() {
+    // Initialize Winsock
+    WSADATA wsaData;
+    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
+        return;
+    }
+
+    // Create listening socket
+    g_listenSocket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (g_listenSocket == INVALID_SOCKET) {
+        WSACleanup();
+        return;
+    }
+
+    // Allow address reuse
+    int optval = 1;
+    setsockopt(g_listenSocket, SOL_SOCKET, SO_REUSEADDR, (const char*)&optval, sizeof(optval));
+
+    // Bind to port
+    sockaddr_in serverAddr = {0};
+    serverAddr.sin_family = AF_INET;
+    serverAddr.sin_addr.s_addr = INADDR_ANY;
+    serverAddr.sin_port = htons(SOCKET_PORT);
+
+    if (bind(g_listenSocket, (sockaddr*)&serverAddr, sizeof(serverAddr)) == SOCKET_ERROR) {
+        closesocket(g_listenSocket);
+        g_listenSocket = INVALID_SOCKET;
+        WSACleanup();
+        return;
+    }
+
+    // Listen for connections
+    if (listen(g_listenSocket, SOMAXCONN) == SOCKET_ERROR) {
+        closesocket(g_listenSocket);
+        g_listenSocket = INVALID_SOCKET;
+        WSACleanup();
+        return;
+    }
+
+    // Accept connections
+    while (g_serverRunning) {
+        // Set timeout for accept
+        fd_set readfds;
+        FD_ZERO(&readfds);
+        FD_SET(g_listenSocket, &readfds);
+
+        timeval timeout;
+        timeout.tv_sec = 1;
+        timeout.tv_usec = 0;
+
+        int result = select(0, &readfds, nullptr, nullptr, &timeout);
+        if (result > 0) {
+            SOCKET clientSocket = accept(g_listenSocket, nullptr, nullptr);
+            if (clientSocket != INVALID_SOCKET) {
+                // Handle client in a new thread
+                std::thread clientThread(HandleClient, clientSocket);
+                clientThread.detach();
+            }
+        }
+    }
+
+    // Cleanup
+    if (g_listenSocket != INVALID_SOCKET) {
+        closesocket(g_listenSocket);
+        g_listenSocket = INVALID_SOCKET;
+    }
+    WSACleanup();
+}
+
+//-----------------------------------------------------------------------------
 // WinMain
 //-----------------------------------------------------------------------------
 
@@ -1304,6 +1495,67 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 
     INITCOMMONCONTROLSEX icex = { sizeof(icex), ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS };
     InitCommonControlsEx(&icex);
+
+    // Check license expiration on startup
+    if (!InitializeLicense()) {
+        MessageBoxW(nullptr,
+            L"===== 授权验证失败 =====\n\n"
+            L"错误: 无法初始化授权系统\n\n"
+            L"可能原因:\n"
+            L"  • 授权文件丢失或损坏\n"
+            L"  • 授权服务未正确安装\n"
+            L"  • 系统时间异常\n\n"
+            L"程序将退出。\n"
+            L"请联系管理员解决授权问题。",
+            L"HDC - 副机 (Intel) - 授权错误",
+            MB_OK | MB_ICONERROR | MB_SYSTEMMODAL);
+        return 1;
+    }
+
+    int64_t expirationTimestamp = GetExpirationTimestamp();
+    if (expirationTimestamp <= 0) {
+        MessageBoxW(nullptr,
+            L"===== 授权验证失败 =====\n\n"
+            L"错误: 无法获取授权有效期\n\n"
+            L"可能原因:\n"
+            L"  • 授权数据读取失败\n"
+            L"  • 授权格式不正确\n"
+            L"  • 授权已被篡改\n\n"
+            L"程序将退出。\n"
+            L"请联系管理员重新授权。",
+            L"HDC - 副机 (Intel) - 授权错误",
+            MB_OK | MB_ICONERROR | MB_SYSTEMMODAL);
+        return 1;
+    }
+
+    // Cache expiration for socket handler (SDK may not work from background thread)
+    g_cachedExpirationTimestamp = expirationTimestamp;
+
+    time_t now = time(nullptr);
+    if (now >= expirationTimestamp) {
+        // Calculate expiration date for display
+        struct tm expiredTm;
+        localtime_s(&expiredTm, &expirationTimestamp);
+        wchar_t expiredDateStr[64];
+        wcsftime(expiredDateStr, 64, L"%Y年%m月%d日", &expiredTm);
+
+        wchar_t expiredMsg[256];
+        swprintf(expiredMsg, 256,
+            L"===== 授权已过期 =====\n\n"
+            L"您的授权已于 %s 过期。\n\n"
+            L"程序将退出。\n"
+            L"请联系管理员续期授权。",
+            expiredDateStr);
+
+        MessageBoxW(nullptr, expiredMsg,
+            L"HDC - 副机 (Intel) - 授权过期",
+            MB_OK | MB_ICONERROR | MB_SYSTEMMODAL);
+        return 1;
+    }
+
+    // Calculate days remaining
+    int64_t secondsRemaining = expirationTimestamp - now;
+    int daysRemaining = (int)(secondsRemaining / 86400);
 
     WNDCLASSEX wc = {0};
     wc.cbSize = sizeof(wc);
@@ -1330,22 +1582,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
 
-    // File path edit box
-    g_hEditFile = CreateWindowEx(
-        WS_EX_CLIENTEDGE, L"EDIT", L"",
-        WS_CHILD | WS_VISIBLE | ES_READONLY | ES_AUTOHSCROLL,
-        0, 0, 0, 0, g_hWnd, (HMENU)IDC_EDIT_FILE, hInstance, nullptr
-    );
-    SendMessage(g_hEditFile, WM_SETFONT, (WPARAM)g_hFont, TRUE);
-
-    // Select button
-    g_hBtnSelect = CreateWindow(
-        L"BUTTON", L"选择主机文件",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        0, 0, 0, 0, g_hWnd, (HMENU)IDC_BTN_SELECT, hInstance, nullptr
-    );
-    SendMessage(g_hBtnSelect, WM_SETFONT, (WPARAM)g_hFont, TRUE);
-
     // 检测可行性 button (initially disabled)
     g_hBtnDetect = CreateWindow(
         L"BUTTON", L"检测可行性",
@@ -1370,13 +1606,43 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     );
     SendMessage(g_hBtnDiagnose, WM_SETFONT, (WPARAM)g_hFont, TRUE);
 
+    // Build initial log message with license info
+    struct tm expirationTm;
+    localtime_s(&expirationTm, &expirationTimestamp);
+    wchar_t expirationDateStr[64];
+    wcsftime(expirationDateStr, 64, L"%Y年%m月%d日", &expirationTm);
+
+    // Get local IP addresses
+    std::wstring localIPs = GetLocalIPAddresses();
+
+    wchar_t initialLogText[1024];
+    swprintf(initialLogText, 1024,
+        L"===== HDC 授权服务器 =====\r\n"
+        L"状态: 已启动\r\n"
+        L"本机IP: %s\r\n"
+        L"监听端口: %d\r\n"
+        L"\r\n"
+        L"授权信息:\r\n"
+        L"  有效期至: %s\r\n"
+        L"  剩余天数: %d 天\r\n"
+        L"\r\n"
+        L"等待主机连接...\r\n",
+        localIPs.c_str(),
+        SOCKET_PORT,
+        expirationDateStr,
+        daysRemaining);
+
     // Log edit box
     g_hEditLog = CreateWindowEx(
-        WS_EX_CLIENTEDGE, L"EDIT", L"请选择主机文件\r\n",
+        WS_EX_CLIENTEDGE, L"EDIT", initialLogText,
         WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
         0, 0, 0, 0, g_hWnd, (HMENU)IDC_EDIT_LOG, hInstance, nullptr
     );
     SendMessage(g_hEditLog, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+
+    // Start socket server thread
+    g_serverRunning = true;
+    g_serverThread = std::thread(SocketServerThread);
 
     ShowWindow(g_hWnd, nCmdShow);
     UpdateWindow(g_hWnd);
@@ -1389,6 +1655,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     while (GetMessage(&msg, nullptr, 0, 0)) {
         TranslateMessage(&msg);
         DispatchMessage(&msg);
+    }
+
+    // Stop socket server
+    g_serverRunning = false;
+    if (g_serverThread.joinable()) {
+        g_serverThread.join();
     }
 
     return (int)msg.wParam;
