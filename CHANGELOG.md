@@ -2,26 +2,15 @@
 
 Version history for HDC Tools (AMD/Intel IOMMU Bypass with Network Transfer).
 
-## HDC Tools - AMD & main_pc Projects
+---
+
+## AMD Project
 
 ### Version 1.2.1 (2026-02-03)
-**AMD Event Log Control**
+**Event Log Control**
 - Added `DisableEventLog(mmioBase)` to suppress IOMMU event logging
 - Per AMD IOMMU Spec 48882: disables EventLogEn/EventIntEn, polls EventLogRun
 - Called before PreemptiveProtect to prevent page fault logging
-
-### Version 1.2.0 (2026-02-03)
-**Intel Project Network Transfer Integration**
-- ✅ Updated Intel project to use network transfer (socket-based) like AMD
-- ✅ Removed file-based device.info reading
-- ✅ Integrated SProtect license SDK functionality
-- ✅ Matched Intel project configuration to AMD for network communication
-- ✅ Updated build configuration with SProtect dependencies
-
-### Version 1.0.8 (2026-01-26)
-**Memory Map Support and Safety**
-- main_pc reads physical RAM ranges from registry
-- Diagnosis skips MMIO/reserved regions to prevent BSOD
 
 ### Version 1.0.7 (2026-01-24)
 **IOTLB Invalidation**
@@ -31,15 +20,9 @@ Version history for HDC Tools (AMD/Intel IOMMU Bypass with Network Transfer).
 **UI Localization**
 - Localized all UI messages to Chinese
 
-### Version 1.0.5 (2026-01-24)
-**Locale & Log Viewer Enhancements**
-- Fixed PCIe enumeration for non-English locales
-- log_viewer added device.info support
-
 ### Version 1.0.4 (2026-01-24)
 **Backup PCI Support**
-- main_pc dropdown for device selection
-- amd fallback with prompt when primary detection fails
+- Fallback with prompt when primary detection fails
 
 ### Version 1.0.3 (2026-01-24)
 **DTE Invalidation Command**
@@ -62,6 +45,36 @@ Version history for HDC Tools (AMD/Intel IOMMU Bypass with Network Transfer).
 - Encrypted logs with timestamps (hdc.log)
 - Encrypted device config (device.info)
 - Win32 GUI with Chinese localization
+
+---
+
+## Intel Project
+
+### Version 1.2.0 (2026-02-03)
+**Network Transfer Integration**
+- Updated to use network transfer (socket-based) like AMD
+- Removed file-based device.info reading
+- Integrated SProtect license SDK functionality
+- Matched configuration to AMD for network communication
+- Updated build configuration with SProtect dependencies
+
+---
+
+## main_pc Project
+
+### Version 1.0.8 (2026-01-26)
+**Memory Map Support and Safety**
+- Reads physical RAM ranges from registry
+- Diagnosis skips MMIO/reserved regions to prevent BSOD
+
+### Version 1.0.5 (2026-01-24)
+**Locale & Log Viewer Enhancements**
+- Fixed PCIe enumeration for non-English locales
+- log_viewer added device.info support
+
+### Version 1.0.4 (2026-01-24)
+**Backup PCI Support**
+- Dropdown for device selection
 
 ---
 
