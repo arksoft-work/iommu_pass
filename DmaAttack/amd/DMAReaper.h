@@ -92,8 +92,22 @@ namespace AMD_IOMMU_MMIO {
     constexpr uint32_t EVENT_LOG_BASE_LOW  = 0x10;
     constexpr uint32_t EVENT_LOG_BASE_HIGH = 0x14;
     constexpr uint32_t CONTROL             = 0x18;
+    constexpr uint32_t EXCL_BASE_LOW       = 0x20;
+    constexpr uint32_t EXCL_BASE_HIGH      = 0x24;
+    constexpr uint32_t EXCL_RANGE_LIMIT    = 0x28;
+    constexpr uint32_t EXT_FEATURE         = 0x30;
+    constexpr uint32_t PPR_LOG_BASE_LOW    = 0x38;
+    constexpr uint32_t PPR_LOG_BASE_HIGH   = 0x3C;
+    // Hardware Event registers (per AMD IOMMU Spec 48882)
+    // Contains info about hardware events that may prevent normal event logging
+    constexpr uint32_t HW_EVENT_UPPER      = 0x40;   // Hardware Event Upper (qword0 of event)
+    constexpr uint32_t HW_EVENT_LOWER      = 0x48;   // Hardware Event Lower (qword1 of event)
+    constexpr uint32_t HW_EVENT_STATUS     = 0x50;   // Hardware Event Status
     constexpr uint32_t CMD_BUF_HEAD        = 0x2000;  // Command buffer head pointer
     constexpr uint32_t CMD_BUF_TAIL        = 0x2008;  // Command buffer tail pointer
+    constexpr uint32_t EVENT_LOG_HEAD      = 0x2010;  // Event log head pointer
+    constexpr uint32_t EVENT_LOG_TAIL      = 0x2018;  // Event log tail pointer
+    constexpr uint32_t STATUS              = 0x2020;  // IOMMU Status Register
 }
 
 // AMD IOMMU Command Types
@@ -115,6 +129,40 @@ struct AMD_DEVICE_TABLE_ENTRY {
     uint64_t qword2;  // Interrupt Remapping
     uint64_t qword3;  // Reserved
 };
+
+//=============================================================================
+// AMD IOMMU Event Log Entry - 16 bytes (per AMD IOMMU Specification)
+//=============================================================================
+// Event types (bits [63:60] of qword1):
+//   0x1 = ILLEGAL_DEV_TABLE_ENTRY
+//   0x2 = IO_PAGE_FAULT
+//   0x3 = DEV_TAB_HARDWARE_ERROR
+//   0x4 = PAGE_TAB_HARDWARE_ERROR
+//   0x5 = ILLEGAL_COMMAND_ERROR
+//   0x6 = COMMAND_HARDWARE_ERROR
+//   0x7 = IOTLB_INV_TIMEOUT
+//   0x8 = INVALID_DEVICE_REQUEST
+//   0x9 = INVALID_PPR_REQUEST
+//   0xA = EVENT_COUNTER_ZERO
+//=============================================================================
+struct AMD_EVENT_LOG_ENTRY {
+    uint64_t qword0;  // DeviceID, Domain, Flags (depends on event type)
+    uint64_t qword1;  // Event Type [63:60], Address/Data (depends on event type)
+};
+
+// Event type codes
+namespace AMD_IOMMU_EVENT {
+    constexpr uint8_t ILLEGAL_DEV_TABLE_ENTRY   = 0x01;
+    constexpr uint8_t IO_PAGE_FAULT             = 0x02;
+    constexpr uint8_t DEV_TAB_HARDWARE_ERROR    = 0x03;
+    constexpr uint8_t PAGE_TAB_HARDWARE_ERROR   = 0x04;
+    constexpr uint8_t ILLEGAL_COMMAND_ERROR     = 0x05;
+    constexpr uint8_t COMMAND_HARDWARE_ERROR    = 0x06;
+    constexpr uint8_t IOTLB_INV_TIMEOUT         = 0x07;
+    constexpr uint8_t INVALID_DEVICE_REQUEST    = 0x08;
+    constexpr uint8_t INVALID_PPR_REQUEST       = 0x09;
+    constexpr uint8_t EVENT_COUNTER_ZERO        = 0x0A;
+}
 
 //=============================================================================
 // Logging
@@ -158,6 +206,53 @@ public:
         uint8_t function = 0;
     };
 
+    //-------------------------------------------------------------------------
+    // Diagnostic result (for RunDiagnostics)
+    //-------------------------------------------------------------------------
+    struct DiagnosticResult {
+        // IOMMU MMIO validation
+        bool mmioValid = false;
+        uint64_t deviceTableBase = 0;
+        uint64_t deviceTableSize = 0;
+        uint64_t eventLogBase = 0;
+        uint64_t eventLogSize = 0;
+        uint32_t controlReg = 0;
+        uint32_t statusReg = 0;
+
+        // DTE integrity check
+        bool dteValid = false;
+        bool dteHasIdentityMapping = false;
+        bool dteExternalModification = false;  // True if DTE differs from expected
+        uint64_t dteQword0 = 0;
+        uint64_t dteQword1 = 0;
+        uint64_t pageTableRoot = 0;
+        int dteMode = 0;
+        bool dteIR = false;  // Read permission
+        bool dteIW = false;  // Write permission
+
+        // Page table verification
+        bool pageTablesValid = false;
+        int mappedGB = 0;
+
+        // Event log analysis (from system memory at Event Log Base)
+        bool eventLogEnabled = false;
+        uint32_t eventCount = 0;
+        uint32_t pageFaultCount = 0;
+        uint32_t illegalDteCount = 0;
+        uint32_t hardwareErrorCount = 0;
+        std::vector<AMD_EVENT_LOG_ENTRY> recentEvents;
+
+        // Hardware Event registers (MMIO 0x40, 0x48, 0x50)
+        // These capture hardware faults that may not be logged to event log
+        bool hwEventValid = false;      // True if HW_EVENT_STATUS indicates valid event
+        uint64_t hwEventUpper = 0;      // Hardware Event Upper (qword0)
+        uint64_t hwEventLower = 0;      // Hardware Event Lower (qword1)
+        uint64_t hwEventStatus = 0;     // Hardware Event Status register
+
+        // Overall status
+        bool allPassed = false;
+    };
+
 public:
     DMAReaper();
     ~DMAReaper();
@@ -199,6 +294,13 @@ public:
     // Apply identity-mapped page tables to device
     // This gives the device full read+write access to all RAM
     bool PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId);
+
+    //-------------------------------------------------------------------------
+    // Diagnostics - Comprehensive IOMMU health check
+    //-------------------------------------------------------------------------
+    // Runs all diagnostic checks and logs results to UI step by step
+    // Returns DiagnosticResult with detailed status of all checks
+    DiagnosticResult RunDiagnostics(uint64_t mmioBase, uint16_t deviceId);
 
     //-------------------------------------------------------------------------
     // Memory Access (public for diagnostics)
@@ -250,6 +352,12 @@ private:
     bool IsAlreadyConfigured(uint64_t deviceTableBase, uint16_t deviceId, uint64_t mmioBase);
     bool VerifyPageTables(uint64_t pageTableRoot, int numGbToMap);
     bool VerifyDte(uint64_t deviceTableBase, uint16_t deviceId, uint64_t expectedRoot);
+
+    //-------------------------------------------------------------------------
+    // Event Log Operations
+    //-------------------------------------------------------------------------
+    bool ReadEventLogEntries(uint64_t mmioBase, std::vector<AMD_EVENT_LOG_ENTRY>& entries, uint32_t maxEntries = 64);
+    const char* GetEventTypeName(uint8_t eventType);
 
 private:
     HANDLE m_hLC = nullptr;
