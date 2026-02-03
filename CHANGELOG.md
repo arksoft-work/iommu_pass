@@ -62,6 +62,12 @@ Version history for HDC Tools (AMD/Intel IOMMU Bypass with Network Transfer).
 
 ## main_pc Project
 
+### Version 1.2.0 (2026-02-03)
+**Network Transfer and License Integration**
+- Updated to use socket-based network transfer (matching AMD/Intel)
+- Integrated SProtect license SDK functionality
+- Synchronized configuration with AMD and Intel projects
+
 ### Version 1.0.8 (2026-01-26)
 **Memory Map Support and Safety**
 - Reads physical RAM ranges from registry
