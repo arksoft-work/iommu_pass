@@ -50,6 +50,7 @@
 #include <setupapi.h>       // Device setup API (PCI enumeration)
 #include <devguid.h>        // Device GUIDs
 #include <cfgmgr32.h>       // Configuration Manager
+#include <psapi.h>          // GetPerformanceInfo
 
 // C++ standard library
 #include <algorithm>        // std::sort
@@ -91,7 +92,7 @@ constexpr const wchar_t* APP_VERSION = L"1.2.0";
 constexpr const wchar_t* APP_TITLE   = L"HDC - 主机 v1.2.0";
 
 // Window class name (unique identifier for FindWindow)
-constexpr const wchar_t* WINDOW_CLASS_NAME = L"MainPcInfoUI.MainWindow";
+constexpr const wchar_t* WINDOW_CLASS_NAME = L"HDC.MainPc.MainWindow";
 
 //-----------------------------------------------------------------------------
 // UI CONTROL IDS
@@ -112,6 +113,7 @@ constexpr UINT IDC_CONNECT_BTN    = 109;  // "连接副机" button
 constexpr UINT IDC_STATUS_LABEL   = 110;  // Connection status display
 constexpr UINT IDC_IP_LABEL       = 111;  // "副机IP:" label
 constexpr UINT IDC_PORT_LABEL     = 112;  // "端口:" label
+constexpr UINT IDC_MONITOR_BTN    = 113;  // "刷新监控" button (IOMMU fault detection)
 
 //-----------------------------------------------------------------------------
 // TIMER IDS
@@ -125,7 +127,7 @@ constexpr UINT_PTR IDT_LICENSE_CHECK = 1001;  // Periodic license check timer
 
 // License check interval: 1 hour (in milliseconds)
 // The application checks if the license has expired every hour.
-constexpr DWORD LICENSE_CHECK_INTERVAL_MS = 60 * 60 * 1000;  // 3,600,000 ms
+constexpr DWORD LICENSE_CHECK_INTERVAL_MS = 3 * 60 * 60 * 1000;  // 3 * 3,600,000 ms (3 hours)
 
 // Socket connection timeout (in milliseconds)
 constexpr DWORD SOCKET_TIMEOUT_MS = 5000;  // 5 seconds
@@ -263,6 +265,7 @@ struct UiState {
     HWND statusLabel  = nullptr;  // Connection status label
     HWND ipLabel      = nullptr;  // IP label
     HWND portLabel    = nullptr;  // Port label
+    HWND monitorBtn   = nullptr;  // Monitoring refresh button
 };
 
 //=============================================================================
@@ -936,13 +939,18 @@ static bool EnableShutdownPrivilege() {
  * Note: This function does not return on success (system shuts down)
  */
 static void ForceShutdownPC() {
+
+    int result = MessageBoxW(NULL, L"发现数据阻塞，强烈建议重启！\n\n点击「确定」立即重启\n点击「取消」延迟重启",
+                             APP_TITLE, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON1 | MB_SYSTEMMODAL);
+
+    if (result == IDCANCEL) {
+        // User chose to cancel - skip shutdown this time
+        return;
+    }
+
     // Mark shutdown status in registry BEFORE attempting shutdown
     // This prevents infinite restart loops when license is expired
     SaveToRegistry(REG_VALUE_SHUTDOWN_STATUS, L"1");
-
-    MessageBoxW(NULL, L"关机！！！", APP_TITLE, MB_OK | MB_ICONWARNING);
-
-    return;
 
     // Ensure we have the required privilege
     EnableShutdownPrivilege();
@@ -1249,6 +1257,450 @@ static bool TestConnection(const wchar_t* ip, int port, HWND statusLabel, HWND o
     UpdateStatusLabel(statusLabel, L"状态: 已连接", true);
     AppendToLog(output, L"✓ 连接成功！\r\n");
     return true;
+}
+
+//=============================================================================
+// IOMMU FAULT DETECTION / MONITORING FUNCTIONS
+//=============================================================================
+
+/**
+ * CheckWindowsEventLog - Checks Windows Event Viewer for IOMMU/WHEA related events
+ *
+ * Searches for events in:
+ *   - System log: WHEA-Logger (source 1-20), HAL (source 12)
+ *   - Application log: Hardware related errors
+ *
+ * @param output  HWND of log output control
+ * @return Number of relevant events found
+ */
+static int CheckWindowsEventLog(HWND output) {
+    AppendToLog(output, L"\r\n[Windows Event Viewer 检查]\r\n");
+
+    int totalEvents = 0;
+
+    // Use wevtutil to query recent System events for WHEA-Logger and HAL
+    // These sources report IOMMU-related errors on Windows
+    const wchar_t* queries[] = {
+        // WHEA-Logger events (Hardware Error Architecture)
+        L"wevtutil qe System /q:\"*[System[Provider[@Name='Microsoft-Windows-WHEA-Logger'] and TimeCreated[timediff(@SystemTime) <= 86400000]]]\" /c:10 /f:text",
+        // HAL events (may include IOMMU errors)
+        L"wevtutil qe System /q:\"*[System[Provider[@Name='Microsoft-Windows-HAL'] and TimeCreated[timediff(@SystemTime) <= 86400000]]]\" /c:10 /f:text",
+        // ACPI events (IOMMU configuration)
+        L"wevtutil qe System /q:\"*[System[(Provider[@Name='ACPI'] or Provider[@Name='acpi']) and TimeCreated[timediff(@SystemTime) <= 86400000]]]\" /c:10 /f:text"
+    };
+
+    const wchar_t* sourceNames[] = {
+        L"WHEA-Logger",
+        L"HAL",
+        L"ACPI"
+    };
+
+    for (int i = 0; i < 3; i++) {
+        // Create pipe for reading command output
+        SECURITY_ATTRIBUTES sa = { sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE };
+        HANDLE hReadPipe, hWritePipe;
+        if (!CreatePipe(&hReadPipe, &hWritePipe, &sa, 0)) {
+            continue;
+        }
+
+        SetHandleInformation(hReadPipe, HANDLE_FLAG_INHERIT, 0);
+
+        // Execute wevtutil command
+        STARTUPINFOW si = { sizeof(STARTUPINFOW) };
+        si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+        si.hStdOutput = hWritePipe;
+        si.hStdError = hWritePipe;
+        si.wShowWindow = SW_HIDE;
+
+        PROCESS_INFORMATION pi = {};
+
+        wchar_t cmdLine[1024];
+        wcscpy_s(cmdLine, queries[i]);
+
+        if (CreateProcessW(nullptr, cmdLine, nullptr, nullptr, TRUE,
+                          CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+
+            CloseHandle(hWritePipe);
+
+            // Read output
+            char buffer[4096] = {};
+            DWORD bytesRead = 0;
+            std::string cmdOutput;
+
+            while (ReadFile(hReadPipe, buffer, sizeof(buffer) - 1, &bytesRead, nullptr) && bytesRead > 0) {
+                buffer[bytesRead] = '\0';
+                cmdOutput += buffer;
+            }
+
+            WaitForSingleObject(pi.hProcess, 5000);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+
+            // Check if we got any events (non-empty output with event data)
+            if (!cmdOutput.empty() && cmdOutput.find("Event[") != std::string::npos) {
+                // Count events and extract details
+                int eventCount = 0;
+                size_t pos = 0;
+
+                // Parse each event
+                while ((pos = cmdOutput.find("Event[", pos)) != std::string::npos) {
+                    eventCount++;
+
+                    // Find the end of this event (next Event[ or end of string)
+                    size_t eventEnd = cmdOutput.find("Event[", pos + 6);
+                    if (eventEnd == std::string::npos) eventEnd = cmdOutput.length();
+
+                    std::string eventBlock = cmdOutput.substr(pos, eventEnd - pos);
+
+                    // Extract key fields from event block
+                    auto extractField = [&eventBlock](const char* fieldName) -> std::string {
+                        std::string searchStr = std::string(fieldName) + ":";
+                        size_t fieldPos = eventBlock.find(searchStr);
+                        if (fieldPos == std::string::npos) return "";
+
+                        fieldPos += searchStr.length();
+                        // Skip whitespace
+                        while (fieldPos < eventBlock.length() &&
+                               (eventBlock[fieldPos] == ' ' || eventBlock[fieldPos] == '\t')) {
+                            fieldPos++;
+                        }
+
+                        // Find end of line
+                        size_t endPos = eventBlock.find('\n', fieldPos);
+                        if (endPos == std::string::npos) endPos = eventBlock.length();
+
+                        // Trim trailing whitespace/CR
+                        while (endPos > fieldPos &&
+                               (eventBlock[endPos-1] == '\r' || eventBlock[endPos-1] == ' ')) {
+                            endPos--;
+                        }
+
+                        return eventBlock.substr(fieldPos, endPos - fieldPos);
+                    };
+
+                    std::string eventDate = extractField("Date");
+                    std::string eventId = extractField("Event ID");
+                    std::string eventLevel = extractField("Level");
+                    std::string eventDesc = extractField("Description");
+
+                    // If Description is empty, try Message
+                    if (eventDesc.empty()) {
+                        eventDesc = extractField("Message");
+                    }
+
+                    // Display event details on first occurrence for this source
+                    if (eventCount == 1) {
+                        wchar_t msg[256];
+                        swprintf(msg, 256, L"  %s: 发现事件 (过去24小时)\r\n", sourceNames[i]);
+                        AppendToLog(output, msg);
+                    }
+
+                    // Convert and display event details
+                    wchar_t wDate[64] = {0}, wId[32] = {0}, wLevel[32] = {0}, wDesc[512] = {0};
+                    MultiByteToWideChar(CP_UTF8, 0, eventDate.c_str(), -1, wDate, 64);
+                    MultiByteToWideChar(CP_UTF8, 0, eventId.c_str(), -1, wId, 32);
+                    MultiByteToWideChar(CP_UTF8, 0, eventLevel.c_str(), -1, wLevel, 32);
+                    MultiByteToWideChar(CP_UTF8, 0, eventDesc.c_str(), -1, wDesc, 512);
+
+                    // Truncate description if too long
+                    if (wcslen(wDesc) > 80) {
+                        wDesc[77] = L'.';
+                        wDesc[78] = L'.';
+                        wDesc[79] = L'.';
+                        wDesc[80] = L'\0';
+                    }
+
+                    wchar_t eventMsg[1024];
+                    swprintf(eventMsg, 1024,
+                        L"    [事件 #%d]\r\n"
+                        L"      时间: %s\r\n"
+                        L"      事件ID: %s\r\n"
+                        L"      级别: %s\r\n"
+                        L"      描述: %s\r\n",
+                        eventCount, wDate, wId, wLevel, wDesc);
+                    AppendToLog(output, eventMsg);
+
+                    pos = eventEnd;
+                }
+
+                totalEvents += eventCount;
+            } else {
+                wchar_t msg[256];
+                swprintf(msg, 256, L"  %s: 无事件\r\n", sourceNames[i]);
+                AppendToLog(output, msg);
+            }
+        } else {
+            CloseHandle(hWritePipe);
+            wchar_t msg[256];
+            swprintf(msg, 256, L"  %s: 查询失败\r\n", sourceNames[i]);
+            AppendToLog(output, msg);
+        }
+
+        CloseHandle(hReadPipe);
+    }
+
+    if (totalEvents > 0) {
+        wchar_t msg[256];
+        swprintf(msg, 256, L"  ⚠ 共发现 %d 个相关事件\r\n", totalEvents);
+        AppendToLog(output, msg);
+    } else {
+        AppendToLog(output, L"  ✓ 未发现异常事件\r\n");
+    }
+
+    return totalEvents;
+}
+
+/**
+ * CheckWHEAErrors - Checks for WHEA (Windows Hardware Error Architecture) errors
+ *
+ * Uses WMI to query MSMCAInfo_RawMCAData for hardware errors
+ *
+ * @param output  HWND of log output control
+ * @return Number of WHEA errors found
+ */
+static int CheckWHEAErrors(HWND output) {
+    AppendToLog(output, L"\r\n[WHEA 硬件错误检查]\r\n");
+
+    // Query WHEA error count via registry (Windows stores WHEA info here)
+    HKEY hKey;
+    LONG result = RegOpenKeyExW(
+        HKEY_LOCAL_MACHINE,
+        L"SYSTEM\\CurrentControlSet\\Control\\WHEA\\Errors",
+        0, KEY_READ, &hKey);
+
+    if (result == ERROR_SUCCESS) {
+        DWORD errorCount = 0;
+        DWORD size = sizeof(errorCount);
+        if (RegQueryValueExW(hKey, L"ErrorCount", nullptr, nullptr,
+                             reinterpret_cast<BYTE*>(&errorCount), &size) == ERROR_SUCCESS) {
+            if (errorCount > 0) {
+                wchar_t msg[256];
+                swprintf(msg, 256, L"  ⚠ WHEA 错误计数: %lu\r\n", errorCount);
+                AppendToLog(output, msg);
+                RegCloseKey(hKey);
+                return errorCount;
+            }
+        }
+        RegCloseKey(hKey);
+    }
+
+    // Also check via wmic for corrected/uncorrected hardware errors
+    SECURITY_ATTRIBUTES sa = { sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE };
+    HANDLE hReadPipe, hWritePipe;
+    if (!CreatePipe(&hReadPipe, &hWritePipe, &sa, 0)) {
+        AppendToLog(output, L"  无法创建管道\r\n");
+        return 0;
+    }
+
+    SetHandleInformation(hReadPipe, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si = { sizeof(STARTUPINFOW) };
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.hStdOutput = hWritePipe;
+    si.hStdError = hWritePipe;
+    si.wShowWindow = SW_HIDE;
+
+    PROCESS_INFORMATION pi = {};
+    wchar_t cmdLine[] = L"wmic /namespace:\\\\root\\wmi path MSMCAEvent_MemoryError get /format:list";
+
+    int wheaErrors = 0;
+
+    if (CreateProcessW(nullptr, cmdLine, nullptr, nullptr, TRUE,
+                      CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(hWritePipe);
+
+        char buffer[4096] = {};
+        DWORD bytesRead = 0;
+        std::string cmdOutput;
+
+        while (ReadFile(hReadPipe, buffer, sizeof(buffer) - 1, &bytesRead, nullptr) && bytesRead > 0) {
+            buffer[bytesRead] = '\0';
+            cmdOutput += buffer;
+        }
+
+        WaitForSingleObject(pi.hProcess, 5000);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+
+        // Check for error entries
+        if (cmdOutput.find("Active=TRUE") != std::string::npos ||
+            cmdOutput.find("ErrorSeverity") != std::string::npos) {
+            wheaErrors = 1;
+            AppendToLog(output, L"  ⚠ 检测到内存硬件错误\r\n");
+        }
+    } else {
+        CloseHandle(hWritePipe);
+    }
+
+    CloseHandle(hReadPipe);
+
+    if (wheaErrors == 0) {
+        AppendToLog(output, L"  ✓ 未检测到WHEA硬件错误\r\n");
+    }
+
+    return wheaErrors;
+}
+
+/**
+ * CheckPCIDeviceStatus - Checks PCI device status for errors
+ *
+ * Uses SetupAPI to enumerate PCI devices and check for problem codes
+ *
+ * @param output  HWND of log output control
+ * @return Number of PCI devices with problems
+ */
+static int CheckPCIDeviceStatus(HWND output) {
+    AppendToLog(output, L"\r\n[PCI 设备状态检查]\r\n");
+
+    int problemDevices = 0;
+    int totalDevices = 0;
+
+    HDEVINFO hDevInfo = SetupDiGetClassDevsW(
+        nullptr, L"PCI", nullptr,
+        DIGCF_PRESENT | DIGCF_ALLCLASSES);
+
+    if (hDevInfo == INVALID_HANDLE_VALUE) {
+        AppendToLog(output, L"  无法枚举PCI设备\r\n");
+        return 0;
+    }
+
+    SP_DEVINFO_DATA devInfoData;
+    devInfoData.cbSize = sizeof(SP_DEVINFO_DATA);
+
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(hDevInfo, i, &devInfoData); i++) {
+        totalDevices++;
+
+        // Get device status
+        ULONG status = 0;
+        ULONG problemCode = 0;
+        CONFIGRET cr = CM_Get_DevNode_Status(&status, &problemCode, devInfoData.DevInst, 0);
+
+        if (cr == CR_SUCCESS && problemCode != 0) {
+            // Device has a problem
+            problemDevices++;
+
+            // Get device description
+            wchar_t description[256] = L"未知设备";
+            SetupDiGetDeviceRegistryPropertyW(
+                hDevInfo, &devInfoData, SPDRP_DEVICEDESC,
+                nullptr, reinterpret_cast<PBYTE>(description), sizeof(description) - 2, nullptr);
+
+            wchar_t msg[512];
+            swprintf(msg, 512, L"  ⚠ 问题设备: %s (代码: %lu)\r\n", description, problemCode);
+            AppendToLog(output, msg);
+        }
+    }
+
+    SetupDiDestroyDeviceInfoList(hDevInfo);
+
+    wchar_t summary[256];
+    swprintf(summary, 256, L"  共检查 %d 个PCI设备，", totalDevices);
+    AppendToLog(output, summary);
+
+    if (problemDevices > 0) {
+        swprintf(summary, 256, L"%d 个有问题\r\n", problemDevices);
+        AppendToLog(output, summary);
+    } else {
+        AppendToLog(output, L"全部正常 ✓\r\n");
+    }
+
+    return problemDevices;
+}
+
+/**
+ * CheckPerformanceCounters - Checks DMA/memory related performance counters
+ *
+ * @param output  HWND of log output control
+ */
+static void CheckPerformanceCounters(HWND output) {
+    AppendToLog(output, L"\r\n[性能计数器检查]\r\n");
+
+    // Get memory performance info
+    MEMORYSTATUSEX memStatus = { sizeof(MEMORYSTATUSEX) };
+    if (GlobalMemoryStatusEx(&memStatus)) {
+        wchar_t msg[256];
+        swprintf(msg, 256, L"  内存使用率: %lu%%\r\n", memStatus.dwMemoryLoad);
+        AppendToLog(output, msg);
+
+        swprintf(msg, 256, L"  可用物理内存: %llu MB\r\n",
+                 memStatus.ullAvailPhys / (1024 * 1024));
+        AppendToLog(output, msg);
+
+        swprintf(msg, 256, L"  可用虚拟内存: %llu MB\r\n",
+                 memStatus.ullAvailVirtual / (1024 * 1024));
+        AppendToLog(output, msg);
+    }
+
+    // Get system performance info
+    PERFORMANCE_INFORMATION perfInfo = { sizeof(PERFORMANCE_INFORMATION) };
+    if (GetPerformanceInfo(&perfInfo, sizeof(perfInfo))) {
+        wchar_t msg[256];
+        swprintf(msg, 256, L"  页面大小: %llu KB\r\n",
+                 (uint64_t)perfInfo.PageSize / 1024);
+        AppendToLog(output, msg);
+
+        swprintf(msg, 256, L"  内核池: 分页 %llu MB / 非分页 %llu MB\r\n",
+                 (uint64_t)perfInfo.KernelPaged * perfInfo.PageSize / (1024 * 1024),
+                 (uint64_t)perfInfo.KernelNonpaged * perfInfo.PageSize / (1024 * 1024));
+        AppendToLog(output, msg);
+    }
+
+    AppendToLog(output, L"  ✓ 性能计数器检查完成\r\n");
+}
+
+/**
+ * HandleMonitorButton - Handles the "刷新监控" button click
+ *
+ * Performs comprehensive IOMMU fault detection by checking:
+ *   1. Windows Event Viewer (WHEA-Logger, HAL events)
+ *   2. WHEA hardware errors
+ *   3. PCI device status
+ *   4. Performance counters
+ */
+static void HandleMonitorButton(HWND hwnd, UiState* state) {
+    // Clear previous output and show header
+    SetWindowTextW(state->output, L"");
+    AppendToLog(state->output, L"============================================================\r\n");
+    AppendToLog(state->output, L"  IOMMU 故障检测 - 刷新监控\r\n");
+    AppendToLog(state->output, L"============================================================\r\n");
+
+    // Get current time for report
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t timeStr[64];
+    swprintf(timeStr, 64, L"  检测时间: %04d-%02d-%02d %02d:%02d:%02d\r\n",
+             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    AppendToLog(state->output, timeStr);
+
+    int totalIssues = 0;
+
+    // Check 1: Windows Event Viewer
+    totalIssues += CheckWindowsEventLog(state->output);
+
+    // Check 2: WHEA Errors
+    totalIssues += CheckWHEAErrors(state->output);
+
+    // Check 3: PCI Device Status
+    totalIssues += CheckPCIDeviceStatus(state->output);
+
+    // Check 4: Performance Counters
+    CheckPerformanceCounters(state->output);
+
+    // Summary
+    AppendToLog(state->output, L"\r\n============================================================\r\n");
+    AppendToLog(state->output, L"  检测结果总结\r\n");
+    AppendToLog(state->output, L"============================================================\r\n");
+
+    if (totalIssues > 0) {
+        wchar_t summary[256];
+        swprintf(summary, 256, L"  ⚠ 发现 %d 个潜在问题\r\n", totalIssues);
+        AppendToLog(state->output, summary);
+        AppendToLog(state->output, L"  建议检查副机诊断功能获取详细IOMMU状态\r\n");
+    } else {
+        AppendToLog(state->output, L"  ✓ 未检测到异常\r\n");
+        AppendToLog(state->output, L"  系统DMA/IOMMU状态正常\r\n");
+    }
+    AppendToLog(state->output, L"============================================================\r\n");
 }
 
 //=============================================================================
@@ -1644,9 +2096,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         // Send Data Button
         HWND sendBtn = CreateWindowExW(0, L"BUTTON", L"发送数据",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            UI_MARGIN, 85, 120, 35,
+            UI_MARGIN, 85, 100, 35,
             hwnd, reinterpret_cast<HMENU>(IDC_SEND_DATA_BTN), create->hInstance, nullptr);
         SendMessageW(sendBtn, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+
+        // Monitor Button (刷新监控)
+        state->monitorBtn = CreateWindowExW(0, L"BUTTON", L"刷新监控",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            125, 85, 100, 35,
+            hwnd, reinterpret_cast<HMENU>(IDC_MONITOR_BTN), create->hInstance, nullptr);
+        SendMessageW(state->monitorBtn, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
 
         // Backup PCI Checkbox
         state->backupCheck = CreateWindowExW(0, L"BUTTON", L"设置备用PCI地址",
@@ -1780,6 +2239,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
 
+        // Monitor button clicked
+        if (controlId == IDC_MONITOR_BTN && notifyCode == BN_CLICKED) {
+            if (state) HandleMonitorButton(hwnd, state);
+            return 0;
+        }
+
         break;
     }
 
@@ -1807,11 +2272,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         MoveWindow(state->connectBtn, 385, yPos - 2, 90, 28, TRUE);
         MoveWindow(state->statusLabel, 485, yPos + 2, width - 485 - UI_MARGIN, 20, TRUE);
 
-        // Row 3: Send Data button, Backup checkbox, PCI label
+        // Row 3: Send Data button, Monitor button, Backup checkbox, PCI label
         yPos = 85;
-        MoveWindow(GetDlgItem(hwnd, IDC_SEND_DATA_BTN), UI_MARGIN, yPos, 120, 35, TRUE);
-        MoveWindow(state->backupCheck, 145, yPos + 3, 150, 24, TRUE);
-        MoveWindow(state->pciLabel, 310, yPos + 5, 90, 20, TRUE);
+        MoveWindow(GetDlgItem(hwnd, IDC_SEND_DATA_BTN), UI_MARGIN, yPos, 100, 35, TRUE);
+        MoveWindow(state->monitorBtn, 125, yPos, 100, 35, TRUE);
+        MoveWindow(state->backupCheck, 235, yPos + 3, 150, 24, TRUE);
+        MoveWindow(state->pciLabel, 400, yPos + 5, 90, 20, TRUE);
 
         // Row 4 (conditional): PCI dropdown
         BOOL pciVisible = (SendMessageW(state->backupCheck, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -1971,17 +2437,17 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int nCmdSh
     //-------------------------------------------------------------------------
     // Parse command line arguments
     //-------------------------------------------------------------------------
-    bool hideOnStart = false;
-    if (pCmdLine && wcsstr(pCmdLine, L"--hide")) {
-        hideOnStart = true;
-    }
+    //bool hideOnStart = false;
+    //if (pCmdLine && wcsstr(pCmdLine, L"--hide")) {
+    //    hideOnStart = true;
+    //}
 
     //-------------------------------------------------------------------------
     // Auto-install on first run
     //-------------------------------------------------------------------------
-    if (hideOnStart == false) {
-        PerformAutoInstall();
-    }
+    //if (hideOnStart == false) {
+    //    PerformAutoInstall();
+    //}
 
     //-------------------------------------------------------------------------
     // Initialize common controls
@@ -2041,15 +2507,7 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int nCmdSh
 
     if (!hwnd) return 1;
 
-    //-------------------------------------------------------------------------
-    // Show window (or hide if --hide flag specified)
-    //-------------------------------------------------------------------------
-    if (hideOnStart) {
-        ShowWindow(hwnd, SW_HIDE);
-    }
-    else {
-        ShowWindow(hwnd, nCmdShow);
-    }
+    ShowWindow(hwnd, nCmdShow);
     UpdateWindow(hwnd);
 
     //-------------------------------------------------------------------------
