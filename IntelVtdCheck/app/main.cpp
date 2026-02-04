@@ -356,6 +356,177 @@ BOOL ReadVtdRegisters(UINT64 registerBase, PVTD_REGISTER_SNAPSHOT pSnapshot)
     return TRUE;
 }
 
+/**
+ * @brief Read physical memory via kernel driver
+ * @param physAddr Physical address to read
+ * @param size Number of bytes to read
+ * @param buffer Output buffer
+ * @return TRUE on success, FALSE on failure
+ */
+BOOL ReadPhysicalMemory(UINT64 physAddr, UINT32 size, PVOID buffer)
+{
+    if (size > VTD_MAX_PHYS_READ) {
+        printf("[ERROR] Read size %u exceeds maximum %u\n", size, VTD_MAX_PHYS_READ);
+        return FALSE;
+    }
+
+    HANDLE hDevice = CreateFileW(
+        VTD_WIN32_NAME,
+        GENERIC_READ | GENERIC_WRITE,
+        0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL
+    );
+
+    if (hDevice == INVALID_HANDLE_VALUE) {
+        printf("[ERROR] Failed to open driver: %lu\n", GetLastError());
+        return FALSE;
+    }
+
+    VTD_READ_PHYS_REQUEST request = {0};
+    request.PhysicalAddress = physAddr;
+    request.Size = size;
+
+    VTD_READ_PHYS_RESPONSE response = {0};
+    DWORD bytesReturned = 0;
+
+    BOOL success = DeviceIoControl(
+        hDevice,
+        IOCTL_VTD_READ_PHYSICAL,
+        &request, sizeof(request),
+        &response, sizeof(response),
+        &bytesReturned, NULL
+    );
+
+    CloseHandle(hDevice);
+
+    if (!success) {
+        printf("[ERROR] ReadPhysical IOCTL failed: %lu\n", GetLastError());
+        return FALSE;
+    }
+
+    if (response.Status != 0) {
+        printf("[ERROR] ReadPhysical driver error: 0x%08X\n", response.Status);
+        return FALSE;
+    }
+
+    memcpy(buffer, response.Data, response.BytesRead);
+    return TRUE;
+}
+
+/**
+ * @brief Look up VT-d mapping for a specific PCI device
+ * @param rootTableAddr Physical address of Root Table (from RTADDR)
+ * @param bus PCI Bus number
+ * @param dev PCI Device number
+ * @param func PCI Function number
+ */
+void LookupDeviceMapping(UINT64 rootTableAddr, UINT8 bus, UINT8 dev, UINT8 func)
+{
+    printf("\n=== Device Mapping Lookup: %02X:%02X.%X ===\n\n", bus, dev, func);
+
+    // Root Table is 4KB, contains 256 Root Entries (one per bus)
+    // Root Entry is 16 bytes (128 bits)
+    UINT64 rteAddr = (rootTableAddr & VTD_ADDR_MASK) + (bus * sizeof(VTD_ROOT_ENTRY));
+
+    printf("Root Table Base:     0x%016llX\n", (unsigned long long)(rootTableAddr & VTD_ADDR_MASK));
+    printf("Root Entry Address:  0x%016llX (bus %u)\n", (unsigned long long)rteAddr, bus);
+
+    // Read Root Table Entry
+    VTD_ROOT_ENTRY rte = {0};
+    if (!ReadPhysicalMemory(rteAddr, sizeof(VTD_ROOT_ENTRY), &rte)) {
+        printf("[ERROR] Failed to read Root Table Entry\n");
+        return;
+    }
+
+    printf("\nRoot Table Entry [%u]:\n", bus);
+    printf("  Lo: 0x%016llX\n", (unsigned long long)rte.Lo);
+    printf("  Hi: 0x%016llX\n", (unsigned long long)rte.Hi);
+    printf("  Present: %s\n", (rte.Lo & 0x1) ? "Yes" : "No");
+
+    if (!(rte.Lo & 0x1)) {
+        printf("\n[!] Root Entry not present - no Context Table for bus %u\n", bus);
+        return;
+    }
+
+    // Extract Context Table Pointer
+    UINT64 ctxTableAddr = rte.Lo & VTD_ADDR_MASK;
+    printf("  Context Table Ptr: 0x%016llX\n", (unsigned long long)ctxTableAddr);
+
+    // Context Table is 4KB, contains 256 Context Entries (one per dev:func)
+    // DevFunc index = (dev << 3) | func
+    UINT8 devfn = (dev << 3) | func;
+    UINT64 cteAddr = ctxTableAddr + (devfn * sizeof(VTD_CONTEXT_ENTRY));
+
+    printf("\nContext Entry Address: 0x%016llX (devfn 0x%02X)\n",
+           (unsigned long long)cteAddr, devfn);
+
+    // Read Context Table Entry
+    VTD_CONTEXT_ENTRY cte = {0};
+    if (!ReadPhysicalMemory(cteAddr, sizeof(VTD_CONTEXT_ENTRY), &cte)) {
+        printf("[ERROR] Failed to read Context Table Entry\n");
+        return;
+    }
+
+    printf("\nContext Table Entry [%02X:%02X.%X]:\n", bus, dev, func);
+    printf("  Lo: 0x%016llX\n", (unsigned long long)cte.Lo);
+    printf("  Hi: 0x%016llX\n", (unsigned long long)cte.Hi);
+
+    // Decode Context Entry
+    BOOL present = (cte.Lo & VTD_CTX_LO_P) != 0;
+    BOOL fpd = (cte.Lo & VTD_CTX_LO_FPD) != 0;
+    UINT8 tt = (UINT8)((cte.Lo & VTD_CTX_LO_TT_MASK) >> VTD_CTX_LO_TT_SHIFT);
+    UINT64 slptptr = cte.Lo & VTD_ADDR_MASK;
+
+    UINT8 aw = (UINT8)(cte.Hi & VTD_CTX_HI_AW_MASK);
+    UINT16 did = (UINT16)((cte.Hi & VTD_CTX_HI_DID_MASK) >> VTD_CTX_HI_DID_SHIFT);
+
+    printf("  Present:           %s\n", present ? "Yes" : "No");
+    printf("  Fault Proc Disable: %s\n", fpd ? "Yes" : "No");
+
+    const char* ttStr[] = {"Untranslated only", "All requests", "Pass-through", "Reserved"};
+    printf("  Translation Type:  %u (%s)\n", tt, ttStr[tt & 0x3]);
+
+    const char* awStr[] = {"30-bit (2-level)", "39-bit (3-level)", "48-bit (4-level)", "57-bit (5-level)"};
+    printf("  Address Width:     %u (%s)\n", aw, awStr[aw & 0x3]);
+    printf("  Domain ID:         %u\n", did);
+    printf("  Page Table Ptr:    0x%016llX\n", (unsigned long long)slptptr);
+
+    if (!present) {
+        printf("\n[!] Context Entry not present - device has no VT-d translation configured\n");
+        return;
+    }
+
+    if (tt == VTD_CTX_TT_PASSTHROUGH) {
+        printf("\n[*] Device is in pass-through mode (identity mapping)\n");
+        return;
+    }
+
+    // Show first level of page table
+    if (slptptr != 0 && aw > 0) {
+        printf("\n--- Page Table Walk (first level) ---\n");
+
+        // Read first 8 entries of the top-level page table
+        VTD_PTE ptes[8] = {0};
+        if (ReadPhysicalMemory(slptptr, sizeof(ptes), ptes)) {
+            for (int i = 0; i < 8; i++) {
+                if (ptes[i].Value != 0) {
+                    BOOL r = (ptes[i].Value & VTD_PTE_R) != 0;
+                    BOOL w = (ptes[i].Value & VTD_PTE_W) != 0;
+                    BOOL sp = (ptes[i].Value & VTD_PTE_SP) != 0;
+                    UINT64 addr = ptes[i].Value & VTD_ADDR_MASK;
+
+                    printf("  [%d] 0x%016llX -> 0x%016llX %s%s%s\n",
+                           i, (unsigned long long)ptes[i].Value,
+                           (unsigned long long)addr,
+                           r ? "R" : "-", w ? "W" : "-",
+                           sp ? " (SuperPage)" : "");
+                }
+            }
+        }
+    }
+
+    printf("\n");
+}
+
 //=============================================================================
 // Register Display
 //=============================================================================
@@ -533,6 +704,28 @@ int main(int argc, char* argv[])
 
     // Display register snapshot
     DisplayRegisterSnapshot(&snapshot);
+
+    // Check if translation is enabled and we have a root table
+    if ((snapshot.GlobalStatus & VTD_GSTS_TES) && snapshot.RootTableAddr != 0) {
+        printf("\n[?] Look up a specific device's VT-d mapping? (y/n): ");
+        char choice = 0;
+        scanf_s(" %c", &choice, 1);
+
+        if (choice == 'y' || choice == 'Y') {
+            UINT32 bus = 0, dev = 0, func = 0;
+            printf("Enter PCI address (Bus Dev Func in hex, e.g., 03 00 0): ");
+            if (scanf_s("%x %x %x", &bus, &dev, &func) == 3) {
+                if (bus > 255 || dev > 31 || func > 7) {
+                    printf("[!] Invalid BDF values\n");
+                } else {
+                    LookupDeviceMapping(snapshot.RootTableAddr,
+                                       (UINT8)bus, (UINT8)dev, (UINT8)func);
+                }
+            } else {
+                printf("[!] Invalid input format\n");
+            }
+        }
+    }
 
     printf("[+] Done.\n");
     return 0;

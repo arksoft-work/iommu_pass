@@ -266,6 +266,77 @@ NTSTATUS DispatchDeviceControl(
         }
         break;
 
+    case IOCTL_VTD_READ_PHYSICAL:
+        {
+            // Validate buffer sizes
+            if (inputLength < sizeof(VTD_READ_PHYS_REQUEST)) {
+                DbgPrint("[VtdCheck] ERROR: Phys read input buffer too small\n");
+                status = STATUS_BUFFER_TOO_SMALL;
+                break;
+            }
+
+            if (outputLength < sizeof(VTD_READ_PHYS_RESPONSE)) {
+                DbgPrint("[VtdCheck] ERROR: Phys read output buffer too small\n");
+                status = STATUS_BUFFER_TOO_SMALL;
+                break;
+            }
+
+            // Get request parameters
+            PVTD_READ_PHYS_REQUEST pPhysRequest = (PVTD_READ_PHYS_REQUEST)buffer;
+            UINT64 physAddr = pPhysRequest->PhysicalAddress;
+            UINT32 readSize = pPhysRequest->Size;
+
+            // Validate read size
+            if (readSize == 0 || readSize > VTD_MAX_PHYS_READ) {
+                DbgPrint("[VtdCheck] ERROR: Invalid read size: %u\n", readSize);
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+
+            // Validate alignment (must be 8-byte aligned for safety)
+            if ((physAddr & 0x7) != 0) {
+                DbgPrint("[VtdCheck] WARNING: PhysAddr not 8-byte aligned: 0x%llX\n", physAddr);
+            }
+
+            DbgPrint("[VtdCheck] ReadPhysical: addr=0x%llX, size=%u\n", physAddr, readSize);
+
+            // Prepare output
+            PVTD_READ_PHYS_RESPONSE pPhysResponse = (PVTD_READ_PHYS_RESPONSE)buffer;
+            RtlZeroMemory(pPhysResponse, sizeof(VTD_READ_PHYS_RESPONSE));
+
+            // Map physical memory
+            PHYSICAL_ADDRESS pa;
+            pa.QuadPart = physAddr;
+
+            PVOID mappedAddr = MmMapIoSpace(pa, readSize, MmNonCached);
+            if (mappedAddr == NULL) {
+                DbgPrint("[VtdCheck] ERROR: MmMapIoSpace failed for 0x%llX\n", physAddr);
+                pPhysResponse->Status = (UINT32)STATUS_INSUFFICIENT_RESOURCES;
+                pPhysResponse->BytesRead = 0;
+                information = sizeof(VTD_READ_PHYS_RESPONSE);
+                status = STATUS_SUCCESS;
+                break;
+            }
+
+            __try {
+                // Copy data
+                RtlCopyMemory(pPhysResponse->Data, mappedAddr, readSize);
+                pPhysResponse->Status = 0;
+                pPhysResponse->BytesRead = readSize;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) {
+                DbgPrint("[VtdCheck] EXCEPTION reading physical memory\n");
+                pPhysResponse->Status = (UINT32)STATUS_ACCESS_VIOLATION;
+                pPhysResponse->BytesRead = 0;
+            }
+
+            MmUnmapIoSpace(mappedAddr, readSize);
+
+            information = sizeof(VTD_READ_PHYS_RESPONSE);
+            status = STATUS_SUCCESS;
+        }
+        break;
+
     default:
         DbgPrint("[VtdCheck] Unknown IOCTL: 0x%08X\n", ioControlCode);
         status = STATUS_INVALID_DEVICE_REQUEST;

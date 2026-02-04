@@ -33,6 +33,14 @@
 // Output: VTD_REGISTER_SNAPSHOT
 #define IOCTL_VTD_READ_SNAPSHOT CTL_CODE(FILE_DEVICE_VTD_CHECK, 0x800, METHOD_BUFFERED, FILE_READ_ACCESS)
 
+// IOCTL: Read physical memory (for VT-d table walking)
+// Input:  VTD_READ_PHYS_REQUEST
+// Output: VTD_READ_PHYS_RESPONSE
+#define IOCTL_VTD_READ_PHYSICAL CTL_CODE(FILE_DEVICE_VTD_CHECK, 0x801, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+// Maximum bytes to read in one IOCTL call (4KB = one page)
+#define VTD_MAX_PHYS_READ   0x1000
+
 //=============================================================================
 // Intel VT-d MMIO Register Offsets
 //=============================================================================
@@ -198,6 +206,71 @@ typedef struct _VTD_REGISTER_SNAPSHOT {
     UINT32 InvalidationCompStatus;  // ICS_REG value
 
 } VTD_REGISTER_SNAPSHOT, *PVTD_REGISTER_SNAPSHOT;
+
+// Input structure for IOCTL_VTD_READ_PHYSICAL
+typedef struct _VTD_READ_PHYS_REQUEST {
+    UINT64 PhysicalAddress;     // Physical address to read
+    UINT32 Size;                // Number of bytes to read (max VTD_MAX_PHYS_READ)
+} VTD_READ_PHYS_REQUEST, *PVTD_READ_PHYS_REQUEST;
+
+// Output structure for IOCTL_VTD_READ_PHYSICAL
+typedef struct _VTD_READ_PHYS_RESPONSE {
+    UINT32 Status;              // 0 = success, non-zero = error code
+    UINT32 BytesRead;           // Actual bytes read
+    UINT8  Data[VTD_MAX_PHYS_READ]; // Buffer for read data
+} VTD_READ_PHYS_RESPONSE, *PVTD_READ_PHYS_RESPONSE;
+
+//=============================================================================
+// Intel VT-d Table Entry Structures
+//=============================================================================
+
+// Address mask for pointer fields: bits [63:12] (4KB aligned)
+#define VTD_ADDR_MASK   0xFFFFFFFFFFFFF000ULL
+
+// Root Table Entry (128 bits / 16 bytes)
+typedef struct _VTD_ROOT_ENTRY {
+    UINT64 Lo;  // Bits [63:12]=CTP (Context Table Pointer), Bit[0]=P (Present)
+    UINT64 Hi;  // Reserved
+} VTD_ROOT_ENTRY, *PVTD_ROOT_ENTRY;
+
+// Context Table Entry (128 bits / 16 bytes)
+typedef struct _VTD_CONTEXT_ENTRY {
+    UINT64 Lo;  // Bits [63:12]=SLPTPTR, Bits[3:2]=TT, Bit[1]=FPD, Bit[0]=P
+    UINT64 Hi;  // Bits [23:8]=DID, Bits[2:0]=AW
+} VTD_CONTEXT_ENTRY, *PVTD_CONTEXT_ENTRY;
+
+// Context Entry Lo field bits
+#define VTD_CTX_LO_P            0x1         // Present
+#define VTD_CTX_LO_FPD          0x2         // Fault Processing Disable
+#define VTD_CTX_LO_TT_MASK      0xC         // Translation Type (bits 3:2)
+#define VTD_CTX_LO_TT_SHIFT     2
+
+// Translation Types
+#define VTD_CTX_TT_UNTRANSLATED     0   // Untranslated requests only
+#define VTD_CTX_TT_ALL              1   // Both translated and untranslated
+#define VTD_CTX_TT_PASSTHROUGH      2   // Pass-through
+
+// Context Entry Hi field bits
+#define VTD_CTX_HI_AW_MASK      0x7         // Address Width (bits 2:0)
+#define VTD_CTX_HI_DID_MASK     0xFFFF00    // Domain ID (bits 23:8)
+#define VTD_CTX_HI_DID_SHIFT    8
+
+// Address Width encodings (for AW field in Context Entry)
+#define VTD_AW_30BIT    0   // 2-level (reserved/legacy)
+#define VTD_AW_39BIT    1   // 3-level page table
+#define VTD_AW_48BIT    2   // 4-level page table
+#define VTD_AW_57BIT    3   // 5-level page table
+
+// Second-Level Page Table Entry (64 bits)
+typedef struct _VTD_PTE {
+    UINT64 Value;
+} VTD_PTE, *PVTD_PTE;
+
+// PTE bits
+#define VTD_PTE_R       0x1     // Read
+#define VTD_PTE_W       0x2     // Write
+#define VTD_PTE_X       0x4     // Execute (first-level only)
+#define VTD_PTE_SP      0x80    // Super Page (large page)
 
 //=============================================================================
 // ACPI DMAR Structures (for user-mode parsing)
