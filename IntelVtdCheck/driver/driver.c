@@ -115,28 +115,23 @@ NTSTATUS ReadVtdRegisterSnapshot(
         // VER_REG (offset 0x00, 32-bit)
         pSnapshot->Version = READ_REGISTER_ULONG((PULONG)(base + VTD_VER_REG));
 
-        // CAP_REG (offset 0x08, 64-bit)
-        pSnapshot->Capability =
-            ((UINT64)READ_REGISTER_ULONG((PULONG)(base + VTD_CAP_REG + 4)) << 32) |
-            READ_REGISTER_ULONG((PULONG)(base + VTD_CAP_REG));
+        // Use READ_REGISTER_ULONG64 for atomic 64-bit reads (available on x64)
+        // This prevents "torn reads" on registers that may change (IQH/IQT)
+
+        // CAP_REG (offset 0x08, 64-bit) - static, but use atomic read for consistency
+        pSnapshot->Capability = READ_REGISTER_ULONG64((PULONG64)(base + VTD_CAP_REG));
 
         // ECAP_REG (offset 0x10, 64-bit)
-        pSnapshot->ExtCapability =
-            ((UINT64)READ_REGISTER_ULONG((PULONG)(base + VTD_ECAP_REG + 4)) << 32) |
-            READ_REGISTER_ULONG((PULONG)(base + VTD_ECAP_REG));
+        pSnapshot->ExtCapability = READ_REGISTER_ULONG64((PULONG64)(base + VTD_ECAP_REG));
 
         // GSTS_REG (offset 0x1C, 32-bit)
         pSnapshot->GlobalStatus = READ_REGISTER_ULONG((PULONG)(base + VTD_GSTS_REG));
 
         // RTADDR_REG (offset 0x20, 64-bit)
-        pSnapshot->RootTableAddr =
-            ((UINT64)READ_REGISTER_ULONG((PULONG)(base + VTD_RTADDR_REG + 4)) << 32) |
-            READ_REGISTER_ULONG((PULONG)(base + VTD_RTADDR_REG));
+        pSnapshot->RootTableAddr = READ_REGISTER_ULONG64((PULONG64)(base + VTD_RTADDR_REG));
 
         // CCMD_REG (offset 0x28, 64-bit)
-        pSnapshot->ContextCmd =
-            ((UINT64)READ_REGISTER_ULONG((PULONG)(base + VTD_CCMD_REG + 4)) << 32) |
-            READ_REGISTER_ULONG((PULONG)(base + VTD_CCMD_REG));
+        pSnapshot->ContextCmd = READ_REGISTER_ULONG64((PULONG64)(base + VTD_CCMD_REG));
 
         // FSTS_REG (offset 0x34, 32-bit)
         pSnapshot->FaultStatus = READ_REGISTER_ULONG((PULONG)(base + VTD_FSTS_REG));
@@ -154,24 +149,16 @@ NTSTATUS ReadVtdRegisterSnapshot(
         pSnapshot->FaultEventUpperAddr = READ_REGISTER_ULONG((PULONG)(base + VTD_FEUADDR_REG));
 
         // AFLOG_REG (offset 0x58, 64-bit)
-        pSnapshot->AdvFaultLog =
-            ((UINT64)READ_REGISTER_ULONG((PULONG)(base + VTD_AFLOG_REG + 4)) << 32) |
-            READ_REGISTER_ULONG((PULONG)(base + VTD_AFLOG_REG));
+        pSnapshot->AdvFaultLog = READ_REGISTER_ULONG64((PULONG64)(base + VTD_AFLOG_REG));
 
-        // IQH_REG (offset 0x80, 64-bit)
-        pSnapshot->InvalidationQueueHead =
-            ((UINT64)READ_REGISTER_ULONG((PULONG)(base + VTD_IQH_REG + 4)) << 32) |
-            READ_REGISTER_ULONG((PULONG)(base + VTD_IQH_REG));
+        // IQH_REG (offset 0x80, 64-bit) - can change, atomic read important
+        pSnapshot->InvalidationQueueHead = READ_REGISTER_ULONG64((PULONG64)(base + VTD_IQH_REG));
 
-        // IQT_REG (offset 0x88, 64-bit)
-        pSnapshot->InvalidationQueueTail =
-            ((UINT64)READ_REGISTER_ULONG((PULONG)(base + VTD_IQT_REG + 4)) << 32) |
-            READ_REGISTER_ULONG((PULONG)(base + VTD_IQT_REG));
+        // IQT_REG (offset 0x88, 64-bit) - can change, atomic read important
+        pSnapshot->InvalidationQueueTail = READ_REGISTER_ULONG64((PULONG64)(base + VTD_IQT_REG));
 
         // IQA_REG (offset 0x90, 64-bit)
-        pSnapshot->InvalidationQueueAddr =
-            ((UINT64)READ_REGISTER_ULONG((PULONG)(base + VTD_IQA_REG + 4)) << 32) |
-            READ_REGISTER_ULONG((PULONG)(base + VTD_IQA_REG));
+        pSnapshot->InvalidationQueueAddr = READ_REGISTER_ULONG64((PULONG64)(base + VTD_IQA_REG));
 
         // ICS_REG (offset 0x9C, 32-bit)
         pSnapshot->InvalidationCompStatus = READ_REGISTER_ULONG((PULONG)(base + VTD_ICS_REG));

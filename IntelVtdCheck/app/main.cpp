@@ -50,23 +50,41 @@ BOOL GetDmarTable(PUCHAR* ppData, PDWORD pSize)
         return FALSE;
     }
 
-    // Allocate buffer
-    PUCHAR buffer = (PUCHAR)malloc(size);
+    // Allocate buffer (with some extra room in case size changes between calls)
+    DWORD allocSize = size + 256;
+    PUCHAR buffer = (PUCHAR)malloc(allocSize);
     if (!buffer) {
-        printf("[ERROR] Failed to allocate %lu bytes for DMAR table\n", size);
+        printf("[ERROR] Failed to allocate %lu bytes for DMAR table\n", allocSize);
         return FALSE;
     }
 
     // Second call to get actual data
-    DWORD actualSize = GetSystemFirmwareTable(ACPI_SIG, DMAR_SIG, buffer, size);
-    if (actualSize == 0 || actualSize != size) {
+    DWORD actualSize = GetSystemFirmwareTable(ACPI_SIG, DMAR_SIG, buffer, allocSize);
+    if (actualSize == 0) {
         printf("[ERROR] GetSystemFirmwareTable failed (data read): %lu\n", GetLastError());
         free(buffer);
         return FALSE;
     }
 
+    // Handle case where table grew between calls (rare but possible)
+    if (actualSize > allocSize) {
+        free(buffer);
+        buffer = (PUCHAR)malloc(actualSize);
+        if (!buffer) {
+            printf("[ERROR] Failed to reallocate %lu bytes for DMAR table\n", actualSize);
+            return FALSE;
+        }
+        DWORD retrySize = GetSystemFirmwareTable(ACPI_SIG, DMAR_SIG, buffer, actualSize);
+        if (retrySize == 0 || retrySize > actualSize) {
+            printf("[ERROR] GetSystemFirmwareTable retry failed\n");
+            free(buffer);
+            return FALSE;
+        }
+        actualSize = retrySize;
+    }
+
     *ppData = buffer;
-    *pSize = size;
+    *pSize = actualSize;
     return TRUE;
 }
 
@@ -119,15 +137,30 @@ BOOL ParseDmarTable(const PUCHAR dmarData, DWORD dmarSize, std::vector<DRHD_INFO
         return FALSE;
     }
 
-    // Validate length
-    if (dmarHeader->Header.Length != dmarSize || dmarHeader->Header.Length > 0x10000) {
-        printf("[ERROR] Invalid DMAR length: header=%u, actual=%lu\n",
+    // Validate length per ACPI spec:
+    // - Header.Length is the authoritative table length
+    // - It must be >= sizeof(DMAR_HEADER)
+    // - It must be <= buffer size (dmarSize)
+    // - Sanity check: not unreasonably large
+    if (dmarHeader->Header.Length < sizeof(DMAR_HEADER)) {
+        printf("[ERROR] DMAR Header.Length too small: %u < %zu\n",
+               dmarHeader->Header.Length, sizeof(DMAR_HEADER));
+        return FALSE;
+    }
+    if (dmarHeader->Header.Length > dmarSize) {
+        printf("[ERROR] DMAR Header.Length exceeds buffer: %u > %lu\n",
                dmarHeader->Header.Length, dmarSize);
         return FALSE;
     }
+    if (dmarHeader->Header.Length > 0x10000) {
+        printf("[WARNING] DMAR unusually large: %u bytes\n", dmarHeader->Header.Length);
+    }
 
-    // Validate checksum
-    if (!ValidateAcpiChecksum(dmarData, dmarSize)) {
+    // Use Header.Length as authoritative table length for parsing
+    DWORD tableLength = dmarHeader->Header.Length;
+
+    // Validate checksum over authoritative length
+    if (!ValidateAcpiChecksum(dmarData, tableLength)) {
         printf("[WARNING] DMAR checksum invalid (continuing anyway)\n");
     }
 
@@ -147,17 +180,17 @@ BOOL ParseDmarTable(const PUCHAR dmarData, DWORD dmarSize, std::vector<DRHD_INFO
         printf("  - X2APIC_OPT_OUT: x2APIC opt-out\n");
     }
 
-    // Parse remapping structures
+    // Parse remapping structures using authoritative tableLength
     DWORD offset = sizeof(DMAR_HEADER);
     UINT32 drhdIndex = 0;
 
-    while (offset + 4 <= dmarSize) {
+    while (offset + 4 <= tableLength) {
         const PUCHAR structPtr = dmarData + offset;
         UINT16 type = *(PUINT16)(structPtr);
         UINT16 length = *(PUINT16)(structPtr + 2);
 
         // Validate structure length
-        if (length < 4 || offset + length > dmarSize) {
+        if (length < 4 || offset + length > tableLength) {
             printf("[WARNING] Invalid remapping structure at offset %lu\n", offset);
             break;
         }
@@ -178,6 +211,44 @@ BOOL ParseDmarTable(const PUCHAR dmarData, DWORD dmarSize, std::vector<DRHD_INFO
             info.RegisterBase = drhd->RegisterBase;
             info.Flags = drhd->Flags;
             info.IncludesPciAll = (drhd->Flags & DRHD_FLAG_INCLUDE_PCI_ALL) != 0;
+
+            // Parse Device Scope entries (follow the DRHD header)
+            if (!info.IncludesPciAll && length > sizeof(DMAR_DRHD)) {
+                UINT16 scopeOffset = sizeof(DMAR_DRHD);
+                printf("  DRHD[%u] Device Scopes:\n", info.Index);
+
+                while (scopeOffset + sizeof(DMAR_DEVICE_SCOPE) <= length) {
+                    const PDMAR_DEVICE_SCOPE scope = (PDMAR_DEVICE_SCOPE)(structPtr + scopeOffset);
+
+                    if (scope->Length < sizeof(DMAR_DEVICE_SCOPE) ||
+                        scopeOffset + scope->Length > length) {
+                        break;
+                    }
+
+                    const char* scopeTypeName = "Unknown";
+                    switch (scope->Type) {
+                        case DMAR_SCOPE_PCI_ENDPOINT: scopeTypeName = "PCI Endpoint"; break;
+                        case DMAR_SCOPE_PCI_BRIDGE:   scopeTypeName = "PCI Bridge"; break;
+                        case DMAR_SCOPE_IOAPIC:       scopeTypeName = "IOAPIC"; break;
+                        case DMAR_SCOPE_HPET:         scopeTypeName = "HPET"; break;
+                        case DMAR_SCOPE_NAMESPACE:    scopeTypeName = "ACPI Namespace"; break;
+                    }
+
+                    // Path entries follow the scope header (each is 2 bytes: Dev:Func)
+                    UINT8 pathLen = (scope->Length - sizeof(DMAR_DEVICE_SCOPE)) / 2;
+                    PUCHAR pathPtr = (PUCHAR)(scope + 1);
+
+                    printf("    - %s: Bus=%02X", scopeTypeName, scope->StartBusNumber);
+                    for (UINT8 p = 0; p < pathLen; p++) {
+                        UINT8 dev = pathPtr[p * 2];
+                        UINT8 func = pathPtr[p * 2 + 1];
+                        printf(" -> %02X:%X", dev, func);
+                    }
+                    printf("\n");
+
+                    scopeOffset += scope->Length;
+                }
+            }
 
             drhdList.push_back(info);
         }
@@ -305,14 +376,28 @@ void DisplayRegisterSnapshot(const PVTD_REGISTER_SNAPSHOT pSnapshot)
 
     // Capability Register
     printf("\nCAP (Capability):        0x%016llX\n", (unsigned long long)pSnapshot->Capability);
-    printf("  - ND (Num Domains):    %u\n", VTD_CAP_ND(pSnapshot->Capability));
+
+    // ND: Number of Domains encoding (not a direct count!)
+    // 000=16, 001=64, 010=256, 011=1K, 100=4K, 101=16K, 110=64K domains
+    {
+        UINT32 nd = VTD_CAP_ND(pSnapshot->Capability);
+        const char* ndStr[] = {"16", "64", "256", "1K", "4K", "16K", "64K", "Reserved"};
+        UINT32 ndBits[] = {4, 6, 8, 10, 12, 14, 16, 0};
+        printf("  - ND (Num Domains):    %u -> %s domains (%u-bit domain-id)\n",
+               nd, ndStr[nd & 0x7], ndBits[nd & 0x7]);
+    }
+
     printf("  - AFL (Adv Fault Log): %s\n", VTD_CAP_AFL(pSnapshot->Capability) ? "Yes" : "No");
     printf("  - RWBF (Write-Buf Flush): %s\n", VTD_CAP_RWBF(pSnapshot->Capability) ? "Required" : "Not required");
     printf("  - CM (Caching Mode):   %s\n", VTD_CAP_CM(pSnapshot->Capability) ? "Yes" : "No");
+
+    // SAGAW: Bitmask of supported AGAW values
+    // Bit 1=39-bit/3-level, Bit 2=48-bit/4-level, Bit 3=57-bit/5-level
     printf("  - SAGAW (Guest Width): 0x%X\n", VTD_CAP_SAGAW(pSnapshot->Capability));
-    if (VTD_CAP_SAGAW(pSnapshot->Capability) & 0x04) printf("    - 3-level (39-bit)\n");
-    if (VTD_CAP_SAGAW(pSnapshot->Capability) & 0x08) printf("    - 4-level (48-bit)\n");
-    if (VTD_CAP_SAGAW(pSnapshot->Capability) & 0x10) printf("    - 5-level (57-bit)\n");
+    if (VTD_CAP_SAGAW(pSnapshot->Capability) & 0x02) printf("    - 3-level (39-bit AGAW)\n");
+    if (VTD_CAP_SAGAW(pSnapshot->Capability) & 0x04) printf("    - 4-level (48-bit AGAW)\n");
+    if (VTD_CAP_SAGAW(pSnapshot->Capability) & 0x08) printf("    - 5-level (57-bit AGAW)\n");
+
     printf("  - MGAW (Max Address):  %u bits\n", VTD_CAP_MGAW(pSnapshot->Capability) + 1);
     printf("  - NFR (Fault Regs):    %u\n", VTD_CAP_NFR(pSnapshot->Capability));
     printf("  - SLLPS (Large Page):  0x%X\n", VTD_CAP_SLLPS(pSnapshot->Capability));
