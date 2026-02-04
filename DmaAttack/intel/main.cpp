@@ -104,9 +104,6 @@ static HWND g_hDiagCancel = nullptr;
 static bool g_diagCancelled = false;
 static bool g_operationSucceeded = false;  // Track if 开始操作 succeeded
 
-// Auto-detect cancel flag
-static bool g_detectCancelled = false;
-
 // Auto-detect result (stored for saving to device.info)
 static DMAReaper::AutoDetectResult g_detectResult;
 
@@ -423,7 +420,6 @@ static void UpdateButtonStates() {
 //-----------------------------------------------------------------------------
 // Worker Threads
 //-----------------------------------------------------------------------------
-
 static void DetectWorkerThread() {
     {
         std::lock_guard<std::mutex> lock(g_logMutex);
@@ -485,73 +481,17 @@ static void DetectWorkerThread() {
         wchar_t uiMsg[256];
         swprintf(uiMsg, 256, L"检测成功!\r\n地址: %d:%d:%d\r\n", bus, dev, func);
         LogToUI(uiMsg);
-
-        reaper.Close();
-        EncryptAndSaveLog();
         g_running = false;
         PostMessage(g_hWnd, WM_OPERATION_DONE, OP_DETECT_SUCCESS, 0);
-        return;
-    }
-
-    //-------------------------------------------------------------------------
-    // Fallback: scan (requires U盘 system to avoid crash)
-    //-------------------------------------------------------------------------
-    LogToFile("[*] FPGA device ID not available, falling back to scan...\n");
-
-    int warnResult = MessageBoxW(g_hWnd,
-        L"板子未自报地址，需要扫描检测。\n\n"
-        L"请确保主机在U盘系统，直接在Windows桌面运行此步骤可能导致意外。\n\n继续吗？",
-        L"HDC - 副机",
-        MB_YESNO | MB_ICONWARNING);
-    if (warnResult != IDYES) {
-        LogToFile("[*] User cancelled scan\n");
-        LogToUI(L"用户取消\r\n");
-        reaper.Close();
-        EncryptAndSaveLog();
-        g_running = false;
-        PostMessage(g_hWnd, WM_OPERATION_DONE, OP_DETECT_FAILED, 0);
-        return;
-    }
-
-    uint64_t mmioBase = reaper.FindIommuMmioBase();
-    if (mmioBase == 0) {
-        LogToFile("[-] ERROR: IOMMU not found\n");
-        LogToUI(L"未找到IOMMU\r\n");
-        reaper.Close();
-        EncryptAndSaveLog();
-        g_running = false;
-        PostMessage(g_hWnd, WM_OPERATION_DONE, OP_DETECT_FAILED, 0);
-        return;
-    }
-
-    snprintf(logMsg, sizeof(logMsg), "[+] IOMMU found at: 0x%016llX\n\n", (unsigned long long)mmioBase);
-    LogToFile(logMsg);
-
-    g_detectResult = DMAReaper::AutoDetectResult();
-    bool success = reaper.AutoDetectDmaDevice(mmioBase, &g_detectResult);
-
-    reaper.Close();
-
-    if (success && g_detectResult.found) {
-        snprintf(logMsg, sizeof(logMsg), "[+] DMA Device Found: Bus %d, Device %d, Function %d\n",
-                 g_detectResult.bus, g_detectResult.device, g_detectResult.function);
-        LogToFile(logMsg);
-
-        wchar_t uiMsg[256];
-        swprintf(uiMsg, 256, L"检测成功!\r\n地址: %d:%d:%d\r\n",
-                 g_detectResult.bus, g_detectResult.device, g_detectResult.function);
-        LogToUI(uiMsg);
-
-        EncryptAndSaveLog();
-        g_running = false;
-        PostMessage(g_hWnd, WM_OPERATION_DONE, OP_DETECT_SUCCESS, 1);  // 1 = scan path, needs restart
     } else {
         LogToFile("[-] DMA device not found\n");
         LogToUI(L"检测失败\r\n");
-        EncryptAndSaveLog();
         g_running = false;
         PostMessage(g_hWnd, WM_OPERATION_DONE, OP_DETECT_FAILED, 0);
     }
+    reaper.Close();
+    EncryptAndSaveLog();
+    return;
 }
 
 static void StartWorkerThread() {
@@ -673,7 +613,7 @@ static void CreateDiagnosisDialog(HINSTANCE hInstance) {
 
     // Create dialog window
     int dlgW = 400;
-    int dlgH = 120;
+    int dlgH = 180;
 
     RECT rcMain;
     GetWindowRect(g_hWnd, &rcMain);

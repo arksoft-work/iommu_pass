@@ -310,10 +310,6 @@ public:
     // Returns true if available, fills outDeviceId with (bus<<8)|(dev<<3)|func
     bool TryGetFpgaDeviceId(uint16_t* outDeviceId);
 
-    // Auto-detect DMA device by self-sabotage test
-    // Temporarily clears each bus's Root Table Entry to find which one is our DMA board
-    bool AutoDetectDmaDevice(uint64_t mmioBase, AutoDetectResult* result);
-
     // Apply identity-mapped page tables to device
     // This gives the device full read+write access to all RAM
     bool PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId);
