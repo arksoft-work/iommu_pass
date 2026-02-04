@@ -12,6 +12,7 @@ ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %ManufacturerName%
 CatalogFile = IntelVtdCheck.cat
 DriverVer   = 01/01/2026,1.0.0.0
+PnpLockdown = 1
 
 [DestinationDirs]
 DefaultDestDir = 12    ; %SystemRoot%\system32\drivers
