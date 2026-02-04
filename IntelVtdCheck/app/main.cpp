@@ -31,9 +31,10 @@
 BOOL GetDmarTable(PUCHAR* ppData, PDWORD pSize)
 {
     // 'ACPI' signature for firmware table provider
-    const DWORD ACPI_SIG = 'IPCA';  // 'ACPI' in little-endian
+    // Construct as little-endian DWORD: 'A' + 'C'<<8 + 'P'<<16 + 'I'<<24
+    const DWORD ACPI_SIG = 'ACPI';
     // 'DMAR' table signature
-    const DWORD DMAR_SIG = 'RAMD';  // 'DMAR' in little-endian
+    const DWORD DMAR_SIG = 'RAMD';
 
     // First call to get required size
     DWORD size = GetSystemFirmwareTable(ACPI_SIG, DMAR_SIG, NULL, 0);
