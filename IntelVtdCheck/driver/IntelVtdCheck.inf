@@ -1,0 +1,62 @@
+;
+; IntelVtdCheck.inf
+;
+; Intel VT-d Register Check Driver (WDM)
+; For authorized security research only.
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+CatalogFile = IntelVtdCheck.cat
+DriverVer   = 01/01/2026,1.0.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12    ; %SystemRoot%\system32\drivers
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+IntelVtdCheck.sys = 1,,
+
+;*****************************************
+; Install Section
+;*****************************************
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTamd64
+
+[Standard.NTamd64]
+%DeviceDesc% = IntelVtdCheck_Device, Root\IntelVtdCheck
+
+[IntelVtdCheck_Device.NT]
+CopyFiles = Driver_CopyFiles
+
+[Driver_CopyFiles]
+IntelVtdCheck.sys
+
+;-------------- Service installation
+[IntelVtdCheck_Device.NT.Services]
+AddService = IntelVtdCheck,%SPSVCINST_ASSOCSERVICE%, IntelVtdCheck_Service_Inst
+
+[IntelVtdCheck_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 3               ; SERVICE_DEMAND_START
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %12%\IntelVtdCheck.sys
+
+;*****************************************
+; Strings
+;*****************************************
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ManufacturerName = "Security Research"
+DiskName = "Intel VT-d Check Installation Disk"
+DeviceDesc = "Intel VT-d Register Check Driver"
+ServiceDesc = "Intel VT-d Register Check Service"
