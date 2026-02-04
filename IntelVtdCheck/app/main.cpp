@@ -412,6 +412,294 @@ BOOL ReadPhysicalMemory(UINT64 physAddr, UINT32 size, PVOID buffer)
     return TRUE;
 }
 
+//=============================================================================
+// Page Table Walking - Full Accessible Range Enumeration
+//=============================================================================
+
+// Structure to track an accessible memory range
+typedef struct _MEM_RANGE {
+    UINT64 Start;
+    UINT64 End;         // Exclusive (Start + Size)
+    BOOL   Read;
+    BOOL   Write;
+} MEM_RANGE;
+
+// Maximum ranges to track (should be enough for most configurations)
+#define MAX_MEM_RANGES 4096
+
+/**
+ * @brief Walk Intel VT-d second-level page tables and enumerate all accessible ranges
+ *
+ * For 48-bit addressing (AGAW=2, 4-level page tables):
+ *   Level 4 (PML4): 512 entries, each covers 512 GB (index bits 47:39)
+ *   Level 3 (PDPT): 512 entries, each covers 1 GB   (index bits 38:30) - can have 1GB large pages
+ *   Level 2 (PD):   512 entries, each covers 2 MB   (index bits 29:21) - can have 2MB large pages
+ *   Level 1 (PT):   512 entries, each covers 4 KB   (index bits 20:12)
+ *
+ * @param pageTableRoot Physical address of PML4 table
+ * @param agaw Address Width (1=39-bit/3-level, 2=48-bit/4-level, 3=57-bit/5-level)
+ * @param ranges Output array of accessible ranges
+ * @param maxRanges Maximum number of ranges
+ * @param rangeCount Output: actual number of ranges found
+ * @return TRUE on success
+ */
+BOOL WalkPageTables(UINT64 pageTableRoot, UINT8 agaw, MEM_RANGE* ranges, UINT32 maxRanges, UINT32* rangeCount)
+{
+    *rangeCount = 0;
+
+    if (pageTableRoot == 0) {
+        printf("[!] Page table root is NULL\n");
+        return FALSE;
+    }
+
+    // Currently only support 48-bit (4-level) page tables
+    if (agaw != 2) {
+        printf("[!] Only 48-bit AGAW (4-level) is currently supported, got AGAW=%u\n", agaw);
+        // For AGAW=1 (39-bit), we'd skip PML4 and start at PDPT
+        // For AGAW=3 (57-bit), we'd add PML5 level
+        return FALSE;
+    }
+
+    printf("\n=== Full Page Table Walk ===\n");
+    printf("PML4 Base: 0x%016llX\n", (unsigned long long)pageTableRoot);
+    printf("Walking all levels (this may take a moment)...\n\n");
+
+    // Size constants
+    const UINT64 SIZE_4KB  = 0x1000ULL;
+    const UINT64 SIZE_2MB  = 0x200000ULL;
+    const UINT64 SIZE_1GB  = 0x40000000ULL;
+    const UINT64 SIZE_512GB = 0x8000000000ULL;
+
+    UINT64 totalAccessible = 0;
+    UINT64 totalReadOnly = 0;
+    UINT32 numRanges = 0;
+
+    // Track current contiguous range for coalescing
+    UINT64 currentRangeStart = 0;
+    UINT64 currentRangeEnd = 0;
+    BOOL   currentRangeR = FALSE;
+    BOOL   currentRangeW = FALSE;
+    BOOL   inRange = FALSE;
+
+    // Lambda-like helper to flush current range
+    auto flushRange = [&]() {
+        if (inRange && numRanges < maxRanges) {
+            ranges[numRanges].Start = currentRangeStart;
+            ranges[numRanges].End = currentRangeEnd;
+            ranges[numRanges].Read = currentRangeR;
+            ranges[numRanges].Write = currentRangeW;
+            numRanges++;
+        }
+        inRange = FALSE;
+    };
+
+    auto addRange = [&](UINT64 start, UINT64 size, BOOL r, BOOL w) {
+        UINT64 end = start + size;
+
+        // Try to coalesce with current range
+        if (inRange && start == currentRangeEnd && r == currentRangeR && w == currentRangeW) {
+            currentRangeEnd = end;
+        } else {
+            flushRange();
+            currentRangeStart = start;
+            currentRangeEnd = end;
+            currentRangeR = r;
+            currentRangeW = w;
+            inRange = TRUE;
+        }
+
+        totalAccessible += size;
+        if (r && !w) totalReadOnly += size;
+    };
+
+    // Read PML4 table (Level 4)
+    VTD_PTE pml4[512] = {0};
+    if (!ReadPhysicalMemory(pageTableRoot, sizeof(pml4), pml4)) {
+        printf("[ERROR] Failed to read PML4 table at 0x%016llX\n", (unsigned long long)pageTableRoot);
+        return FALSE;
+    }
+
+    // Walk PML4 entries
+    for (int pml4Idx = 0; pml4Idx < 512; pml4Idx++) {
+        if (!(pml4[pml4Idx].Value & VTD_PTE_R)) continue;  // Not present/readable
+
+        UINT64 pml4Base = (UINT64)pml4Idx * SIZE_512GB;
+        UINT64 pdptAddr = pml4[pml4Idx].Value & VTD_ADDR_MASK;
+
+        // Read PDPT table (Level 3)
+        VTD_PTE pdpt[512] = {0};
+        if (!ReadPhysicalMemory(pdptAddr, sizeof(pdpt), pdpt)) {
+            printf("[WARNING] Failed to read PDPT at 0x%016llX (PML4[%d])\n",
+                   (unsigned long long)pdptAddr, pml4Idx);
+            continue;
+        }
+
+        for (int pdptIdx = 0; pdptIdx < 512; pdptIdx++) {
+            if (!(pdpt[pdptIdx].Value & VTD_PTE_R)) continue;
+
+            UINT64 pdptBase = pml4Base + (UINT64)pdptIdx * SIZE_1GB;
+            BOOL pdptR = (pdpt[pdptIdx].Value & VTD_PTE_R) != 0;
+            BOOL pdptW = (pdpt[pdptIdx].Value & VTD_PTE_W) != 0;
+
+            // Check for 1GB large page
+            if (pdpt[pdptIdx].Value & VTD_PTE_SP) {
+                UINT64 physAddr = pdpt[pdptIdx].Value & 0xFFFFFFC0000000ULL;  // 1GB aligned
+                addRange(physAddr, SIZE_1GB, pdptR, pdptW);
+                continue;
+            }
+
+            UINT64 pdAddr = pdpt[pdptIdx].Value & VTD_ADDR_MASK;
+
+            // Read PD table (Level 2)
+            VTD_PTE pd[512] = {0};
+            if (!ReadPhysicalMemory(pdAddr, sizeof(pd), pd)) {
+                continue;
+            }
+
+            for (int pdIdx = 0; pdIdx < 512; pdIdx++) {
+                if (!(pd[pdIdx].Value & VTD_PTE_R)) continue;
+
+                UINT64 pdBase = pdptBase + (UINT64)pdIdx * SIZE_2MB;
+                BOOL pdR = (pd[pdIdx].Value & VTD_PTE_R) != 0;
+                BOOL pdW = (pd[pdIdx].Value & VTD_PTE_W) != 0;
+
+                // Check for 2MB large page
+                if (pd[pdIdx].Value & VTD_PTE_SP) {
+                    UINT64 physAddr = pd[pdIdx].Value & 0xFFFFFFFFE00000ULL;  // 2MB aligned
+                    addRange(physAddr, SIZE_2MB, pdR, pdW);
+                    continue;
+                }
+
+                UINT64 ptAddr = pd[pdIdx].Value & VTD_ADDR_MASK;
+
+                // Read PT table (Level 1)
+                VTD_PTE pt[512] = {0};
+                if (!ReadPhysicalMemory(ptAddr, sizeof(pt), pt)) {
+                    continue;
+                }
+
+                for (int ptIdx = 0; ptIdx < 512; ptIdx++) {
+                    if (!(pt[ptIdx].Value & VTD_PTE_R)) continue;
+
+                    UINT64 physAddr = pt[ptIdx].Value & VTD_ADDR_MASK;
+                    BOOL ptR = (pt[ptIdx].Value & VTD_PTE_R) != 0;
+                    BOOL ptW = (pt[ptIdx].Value & VTD_PTE_W) != 0;
+
+                    addRange(physAddr, SIZE_4KB, ptR, ptW);
+                }
+            }
+        }
+    }
+
+    // Flush final range
+    flushRange();
+
+    *rangeCount = numRanges;
+
+    // Print summary
+    printf("\n=== Accessible Memory Ranges ===\n");
+    printf("%-20s %-20s %-12s %s\n", "Start", "End", "Size", "Perms");
+    printf("%-20s %-20s %-12s %s\n", "--------------------", "--------------------", "------------", "-----");
+
+    for (UINT32 i = 0; i < numRanges && i < 50; i++) {  // Show first 50 ranges
+        UINT64 size = ranges[i].End - ranges[i].Start;
+        const char* sizeUnit = "B";
+        double sizeVal = (double)size;
+
+        if (size >= 0x40000000) { sizeVal = size / (double)0x40000000; sizeUnit = "GB"; }
+        else if (size >= 0x100000) { sizeVal = size / (double)0x100000; sizeUnit = "MB"; }
+        else if (size >= 0x400) { sizeVal = size / (double)0x400; sizeUnit = "KB"; }
+
+        printf("0x%016llX - 0x%016llX %8.1f %-2s %s%s\n",
+               (unsigned long long)ranges[i].Start,
+               (unsigned long long)(ranges[i].End - 1),
+               sizeVal, sizeUnit,
+               ranges[i].Read ? "R" : "-",
+               ranges[i].Write ? "W" : "-");
+    }
+
+    if (numRanges > 50) {
+        printf("... and %u more ranges\n", numRanges - 50);
+    }
+
+    // Print totals
+    printf("\n=== Summary ===\n");
+    printf("Total ranges:     %u\n", numRanges);
+
+    double totalGB = totalAccessible / (double)SIZE_1GB;
+    double roGB = totalReadOnly / (double)SIZE_1GB;
+    double rwGB = (totalAccessible - totalReadOnly) / (double)SIZE_1GB;
+
+    printf("Total accessible: %.2f GB (0x%llX bytes)\n", totalGB, (unsigned long long)totalAccessible);
+    printf("  Read-Write:     %.2f GB\n", rwGB);
+    printf("  Read-Only:      %.2f GB\n", roGB);
+
+    // Check if this looks like identity mapping
+    if (numRanges > 0) {
+        BOOL looksLikeIdentity = TRUE;
+        for (UINT32 i = 0; i < numRanges && looksLikeIdentity; i++) {
+            // For identity mapping, the IOVA should equal the physical address
+            // In our walk, we're treating the index as IOVA, so we check if
+            // the ranges are contiguous and start from 0
+            // This is a simplified check - true identity mapping check would need IOVA tracking
+        }
+
+        // Simple heuristic: if we have very few ranges covering large contiguous space
+        if (numRanges <= 4 && totalAccessible >= 0x100000000ULL) {  // >= 4GB
+            printf("\n[*] This appears to be an IDENTITY MAPPING (IOVA = Physical Address)\n");
+            printf("    Device can access %.2f GB of physical memory directly.\n", totalGB);
+        }
+    }
+
+    return TRUE;
+}
+
+/**
+ * @brief Check if page tables provide full access to system RAM
+ * @param pageTableRoot Physical address of PML4 table
+ * @param agaw Address Width
+ * @param expectedRamGB Expected system RAM in GB
+ */
+void CheckFullAccess(UINT64 pageTableRoot, UINT8 agaw, UINT32 expectedRamGB)
+{
+    MEM_RANGE* ranges = (MEM_RANGE*)malloc(MAX_MEM_RANGES * sizeof(MEM_RANGE));
+    if (!ranges) {
+        printf("[ERROR] Failed to allocate range buffer\n");
+        return;
+    }
+
+    UINT32 rangeCount = 0;
+    if (WalkPageTables(pageTableRoot, agaw, ranges, MAX_MEM_RANGES, &rangeCount)) {
+        // Calculate total RW access
+        UINT64 totalRW = 0;
+        for (UINT32 i = 0; i < rangeCount; i++) {
+            if (ranges[i].Read && ranges[i].Write) {
+                totalRW += ranges[i].End - ranges[i].Start;
+            }
+        }
+
+        UINT64 expectedBytes = (UINT64)expectedRamGB * 0x40000000ULL;
+        double coverage = (totalRW * 100.0) / expectedBytes;
+
+        printf("\n=== Full Access Check ===\n");
+        printf("Expected RAM:     %u GB\n", expectedRamGB);
+        printf("Accessible (RW):  %.2f GB\n", totalRW / (double)0x40000000);
+        printf("Coverage:         %.1f%%\n", coverage);
+
+        if (coverage >= 99.0) {
+            printf("\n[+] FULL ACCESS: Device has R/W access to essentially all system RAM!\n");
+        } else if (coverage >= 90.0) {
+            printf("\n[*] NEAR-FULL ACCESS: Device has R/W access to most system RAM (%.1f%%)\n", coverage);
+        } else if (coverage >= 50.0) {
+            printf("\n[*] PARTIAL ACCESS: Device has R/W access to some system RAM (%.1f%%)\n", coverage);
+        } else {
+            printf("\n[-] LIMITED ACCESS: Device has restricted memory access (%.1f%%)\n", coverage);
+        }
+    }
+
+    free(ranges);
+}
+
 /**
  * @brief Look up VT-d mapping for a specific PCI device
  * @param rootTableAddr Physical address of Root Table (from RTADDR)
@@ -496,32 +784,41 @@ void LookupDeviceMapping(UINT64 rootTableAddr, UINT8 bus, UINT8 dev, UINT8 func)
     }
 
     if (tt == VTD_CTX_TT_PASSTHROUGH) {
-        printf("\n[*] Device is in pass-through mode (identity mapping)\n");
+        printf("\n=============================================================\n");
+        printf("[*] Device is in PASS-THROUGH mode (TT=2)\n");
+        printf("=============================================================\n");
+        printf("\n");
+        printf("In pass-through mode, the IOMMU performs IDENTITY MAPPING:\n");
+        printf("  - IO Virtual Address (IOVA) = Physical Address (PA)\n");
+        printf("  - Device can access ALL physical memory directly\n");
+        printf("  - No page table translation is performed\n");
+        printf("  - Page Table Pointer is ignored (can be 0)\n");
+        printf("\n");
+        printf("[!] WARNING: This device has UNRESTRICTED access to system RAM!\n");
+        printf("    Any DMA operation from this device bypasses IOMMU protection.\n");
+        printf("\n");
         return;
     }
 
-    // Show first level of page table
-    if (slptptr != 0 && aw > 0) {
-        printf("\n--- Page Table Walk (first level) ---\n");
+    // TT=1: Second-level translation - walk the page tables
+    if (tt == 1 && slptptr != 0) {
+        printf("\n[*] Device uses second-level translation (TT=1)\n");
+        printf("    Walking page tables to enumerate accessible memory...\n");
 
-        // Read first 8 entries of the top-level page table
-        VTD_PTE ptes[8] = {0};
-        if (ReadPhysicalMemory(slptptr, sizeof(ptes), ptes)) {
-            for (int i = 0; i < 8; i++) {
-                if (ptes[i].Value != 0) {
-                    BOOL r = (ptes[i].Value & VTD_PTE_R) != 0;
-                    BOOL w = (ptes[i].Value & VTD_PTE_W) != 0;
-                    BOOL sp = (ptes[i].Value & VTD_PTE_SP) != 0;
-                    UINT64 addr = ptes[i].Value & VTD_ADDR_MASK;
-
-                    printf("  [%d] 0x%016llX -> 0x%016llX %s%s%s\n",
-                           i, (unsigned long long)ptes[i].Value,
-                           (unsigned long long)addr,
-                           r ? "R" : "-", w ? "W" : "-",
-                           sp ? " (SuperPage)" : "");
-                }
-            }
+        // Ask user for expected RAM size for coverage calculation
+        printf("\n[?] Enter expected system RAM size in GB (e.g., 32): ");
+        UINT32 expectedRamGB = 32;
+        scanf_s("%u", &expectedRamGB);
+        if (expectedRamGB == 0 || expectedRamGB > 1024) {
+            expectedRamGB = 32;
+            printf("    Using default: %u GB\n", expectedRamGB);
         }
+
+        // Perform full page table walk
+        CheckFullAccess(slptptr, aw, expectedRamGB);
+    } else if (slptptr == 0) {
+        printf("\n[!] Page Table Pointer is NULL - no translation tables configured!\n");
+        printf("    Device DMA requests may fault or be blocked.\n");
     }
 
     printf("\n");
