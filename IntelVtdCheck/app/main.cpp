@@ -770,7 +770,12 @@ void LookupDeviceMapping(UINT64 rootTableAddr, UINT8 bus, UINT8 dev, UINT8 func)
     printf("  Present:           %s\n", present ? "Yes" : "No");
     printf("  Fault Proc Disable: %s\n", fpd ? "Yes" : "No");
 
-    const char* ttStr[] = {"Untranslated only", "All requests", "Pass-through", "Reserved"};
+    // Intel VT-d Legacy Context-Entry Translation Type (T) at bits 3:2:
+    //   0 (00b): Second-level translation only (uses SLPTPTR)
+    //   1 (01b): Device-TLB support (reserved if ECAP.DT=0)
+    //   2 (10b): Pass-through (reserved if ECAP.PT=0)
+    //   3 (11b): Reserved
+    const char* ttStr[] = {"Second-level (SLPTPTR)", "Device-TLB", "Pass-through", "Reserved"};
     printf("  Translation Type:  %u (%s)\n", tt, ttStr[tt & 0x3]);
 
     const char* awStr[] = {"30-bit (2-level)", "39-bit (3-level)", "48-bit (4-level)", "57-bit (5-level)"};
@@ -784,25 +789,15 @@ void LookupDeviceMapping(UINT64 rootTableAddr, UINT8 bus, UINT8 dev, UINT8 func)
     }
 
     if (tt == VTD_CTX_TT_PASSTHROUGH) {
-        printf("\n=============================================================\n");
-        printf("[*] Device is in PASS-THROUGH mode (TT=2)\n");
-        printf("=============================================================\n");
-        printf("\n");
-        printf("In pass-through mode, the IOMMU performs IDENTITY MAPPING:\n");
-        printf("  - IO Virtual Address (IOVA) = Physical Address (PA)\n");
-        printf("  - Device can access ALL physical memory directly\n");
-        printf("  - No page table translation is performed\n");
-        printf("  - Page Table Pointer is ignored (can be 0)\n");
-        printf("\n");
-        printf("[!] WARNING: This device has UNRESTRICTED access to system RAM!\n");
-        printf("    Any DMA operation from this device bypasses IOMMU protection.\n");
-        printf("\n");
+        printf("\n[*] Device is in pass-through mode (identity mapping)\n");
         return;
     }
 
-    // TT=1: Second-level translation - walk the page tables
-    if (tt == 1 && slptptr != 0) {
-        printf("\n[*] Device uses second-level translation (TT=1)\n");
+    // TT=0 or TT=1: both use SLPTPTR for second-level translation
+    // TT=0: untranslated requests only (standard second-level)
+    // TT=1: untranslated + translated requests (Device-TLB, reserved if ECAP.DT=0)
+    if ((tt == VTD_CTX_TT_UNTRANSLATED || tt == VTD_CTX_TT_ALL) && slptptr != 0) {
+        printf("\n[*] Device uses second-level translation (TT=%u)\n", tt);
         printf("    Walking page tables to enumerate accessible memory...\n");
 
         // Ask user for expected RAM size for coverage calculation
@@ -816,7 +811,7 @@ void LookupDeviceMapping(UINT64 rootTableAddr, UINT8 bus, UINT8 dev, UINT8 func)
 
         // Perform full page table walk
         CheckFullAccess(slptptr, aw, expectedRamGB);
-    } else if (slptptr == 0) {
+    } else if (slptptr == 0 && tt != VTD_CTX_TT_PASSTHROUGH) {
         printf("\n[!] Page Table Pointer is NULL - no translation tables configured!\n");
         printf("    Device DMA requests may fault or be blocked.\n");
     }
@@ -930,6 +925,158 @@ void DisplayRegisterSnapshot(const PVTD_REGISTER_SNAPSHOT pSnapshot)
 }
 
 //=============================================================================
+// JSON Export for DMAReaper
+//=============================================================================
+
+/**
+ * @brief Export VT-d configuration to JSON file for DMAReaper consumption
+ *
+ * Outputs all information needed to correctly build page tables:
+ * - SAGAW (valid AW values), MGAW (max address), SLLPS (large page support)
+ * - ECAP.C (page-walk coherency), CAP.RWBF (write-buffer flush)
+ * - Current CTE (DID, TT, AW to preserve/match)
+ * - Invalidation queue state (for cache invalidation)
+ *
+ * @param filename Output JSON file path
+ * @param haw Host Address Width from DMAR table
+ * @param drhd Selected DRHD info
+ * @param snapshot VT-d register snapshot
+ * @param bus Target PCI bus
+ * @param dev Target PCI device
+ * @param func Target PCI function
+ * @return TRUE on success
+ */
+BOOL ExportVtdConfig(
+    const char* filename,
+    UINT8 haw,
+    const DRHD_INFO* drhd,
+    const VTD_REGISTER_SNAPSHOT* snapshot,
+    UINT8 bus, UINT8 dev, UINT8 func)
+{
+    // Read RTE for target bus
+    UINT64 rootTableBase = snapshot->RootTableAddr & VTD_ADDR_MASK;
+    UINT64 rteAddr = rootTableBase + (bus * sizeof(VTD_ROOT_ENTRY));
+
+    VTD_ROOT_ENTRY rte = {0};
+    if (!ReadPhysicalMemory(rteAddr, sizeof(VTD_ROOT_ENTRY), &rte)) {
+        printf("[ERROR] Failed to read Root Table Entry for bus %u\n", bus);
+        return FALSE;
+    }
+
+    BOOL rtePresent = (rte.Lo & 0x1) != 0;
+    UINT64 ctxTablePtr = rte.Lo & VTD_ADDR_MASK;
+
+    // Read CTE for target device
+    VTD_CONTEXT_ENTRY cte = {0};
+    BOOL cteRead = FALSE;
+    if (rtePresent && ctxTablePtr != 0) {
+        UINT8 devfn = (dev << 3) | func;
+        UINT64 cteAddr = ctxTablePtr + (devfn * sizeof(VTD_CONTEXT_ENTRY));
+        cteRead = ReadPhysicalMemory(cteAddr, sizeof(VTD_CONTEXT_ENTRY), &cte);
+    }
+
+    // Decode CTE fields
+    BOOL ctePresent = (cte.Lo & VTD_CTX_LO_P) != 0;
+    UINT8 tt = (UINT8)((cte.Lo & VTD_CTX_LO_TT_MASK) >> VTD_CTX_LO_TT_SHIFT);
+    UINT8 aw = (UINT8)(cte.Hi & VTD_CTX_HI_AW_MASK);
+    UINT16 did = (UINT16)((cte.Hi & VTD_CTX_HI_DID_MASK) >> VTD_CTX_HI_DID_SHIFT);
+    UINT64 slptptr = cte.Lo & VTD_ADDR_MASK;
+
+    // Decode CAP fields
+    UINT32 sagaw = VTD_CAP_SAGAW(snapshot->Capability);
+    UINT32 mgaw = VTD_CAP_MGAW(snapshot->Capability) + 1;  // Stored as N-1
+    UINT32 sllps = VTD_CAP_SLLPS(snapshot->Capability);
+    UINT32 nd = VTD_CAP_ND(snapshot->Capability);
+    const UINT32 ndDomains[] = {16, 64, 256, 1024, 4096, 16384, 65536, 0};
+
+    // Decode ECAP fields
+    UINT32 iro = VTD_ECAP_IRO(snapshot->ExtCapability);
+
+    // Write JSON
+    FILE* f = fopen(filename, "w");
+    if (!f) {
+        printf("[ERROR] Failed to open %s for writing\n", filename);
+        return FALSE;
+    }
+
+    fprintf(f, "{\n");
+
+    // DMAR section
+    fprintf(f, "  \"dmar\": {\n");
+    fprintf(f, "    \"hostAddressWidth\": %u\n", haw);
+    fprintf(f, "  },\n");
+
+    // DRHD section
+    fprintf(f, "  \"drhd\": {\n");
+    fprintf(f, "    \"segment\": %u,\n", drhd->Segment);
+    fprintf(f, "    \"registerBase\": \"0x%016llX\",\n", (unsigned long long)drhd->RegisterBase);
+    fprintf(f, "    \"includesPciAll\": %s\n", drhd->IncludesPciAll ? "true" : "false");
+    fprintf(f, "  },\n");
+
+    // Raw registers section
+    fprintf(f, "  \"registers\": {\n");
+    fprintf(f, "    \"version\": \"0x%08X\",\n", snapshot->Version);
+    fprintf(f, "    \"capability\": \"0x%016llX\",\n", (unsigned long long)snapshot->Capability);
+    fprintf(f, "    \"extCapability\": \"0x%016llX\",\n", (unsigned long long)snapshot->ExtCapability);
+    fprintf(f, "    \"globalStatus\": \"0x%08X\",\n", snapshot->GlobalStatus);
+    fprintf(f, "    \"rootTableAddr\": \"0x%016llX\",\n", (unsigned long long)snapshot->RootTableAddr);
+    fprintf(f, "    \"faultStatus\": \"0x%08X\",\n", snapshot->FaultStatus);
+    fprintf(f, "    \"iqAddr\": \"0x%016llX\",\n", (unsigned long long)snapshot->InvalidationQueueAddr);
+    fprintf(f, "    \"iqHead\": \"0x%016llX\",\n", (unsigned long long)snapshot->InvalidationQueueHead);
+    fprintf(f, "    \"iqTail\": \"0x%016llX\"\n", (unsigned long long)snapshot->InvalidationQueueTail);
+    fprintf(f, "  },\n");
+
+    // Decoded capabilities section (what DMAReaper needs)
+    fprintf(f, "  \"capabilities\": {\n");
+    fprintf(f, "    \"sagaw\": %u,\n", sagaw);
+    fprintf(f, "    \"sagaw_39bit\": %s,\n", (sagaw & 0x02) ? "true" : "false");
+    fprintf(f, "    \"sagaw_48bit\": %s,\n", (sagaw & 0x04) ? "true" : "false");
+    fprintf(f, "    \"sagaw_57bit\": %s,\n", (sagaw & 0x08) ? "true" : "false");
+    fprintf(f, "    \"mgaw\": %u,\n", mgaw);
+    fprintf(f, "    \"sllps\": %u,\n", sllps);
+    fprintf(f, "    \"sllps_2mb\": %s,\n", (sllps & 0x1) ? "true" : "false");
+    fprintf(f, "    \"sllps_1gb\": %s,\n", (sllps & 0x2) ? "true" : "false");
+    fprintf(f, "    \"nd\": %u,\n", nd);
+    fprintf(f, "    \"maxDomains\": %u,\n", ndDomains[nd & 0x7]);
+    fprintf(f, "    \"rwbf\": %s,\n", VTD_CAP_RWBF(snapshot->Capability) ? "true" : "false");
+    fprintf(f, "    \"cm\": %s,\n", VTD_CAP_CM(snapshot->Capability) ? "true" : "false");
+    fprintf(f, "    \"pageWalkCoherency\": %s,\n", VTD_ECAP_C(snapshot->ExtCapability) ? "true" : "false");
+    fprintf(f, "    \"queuedInvalidation\": %s,\n", VTD_ECAP_QI(snapshot->ExtCapability) ? "true" : "false");
+    fprintf(f, "    \"deviceTlb\": %s,\n", VTD_ECAP_DT(snapshot->ExtCapability) ? "true" : "false");
+    fprintf(f, "    \"passThrough\": %s,\n", VTD_ECAP_PT(snapshot->ExtCapability) ? "true" : "false");
+    fprintf(f, "    \"iotlbRegOffset\": %u\n", iro * 16);
+    fprintf(f, "  },\n");
+
+    // Device section
+    fprintf(f, "  \"device\": {\n");
+    fprintf(f, "    \"bus\": %u,\n", bus);
+    fprintf(f, "    \"dev\": %u,\n", dev);
+    fprintf(f, "    \"func\": %u,\n", func);
+    fprintf(f, "    \"rte\": {\n");
+    fprintf(f, "      \"lo\": \"0x%016llX\",\n", (unsigned long long)rte.Lo);
+    fprintf(f, "      \"hi\": \"0x%016llX\",\n", (unsigned long long)rte.Hi);
+    fprintf(f, "      \"present\": %s,\n", rtePresent ? "true" : "false");
+    fprintf(f, "      \"contextTablePtr\": \"0x%016llX\"\n", (unsigned long long)ctxTablePtr);
+    fprintf(f, "    },\n");
+    fprintf(f, "    \"cte\": {\n");
+    fprintf(f, "      \"lo\": \"0x%016llX\",\n", (unsigned long long)cte.Lo);
+    fprintf(f, "      \"hi\": \"0x%016llX\",\n", (unsigned long long)cte.Hi);
+    fprintf(f, "      \"present\": %s,\n", ctePresent ? "true" : "false");
+    fprintf(f, "      \"translationType\": %u,\n", tt);
+    fprintf(f, "      \"addressWidth\": %u,\n", aw);
+    fprintf(f, "      \"domainId\": %u,\n", did);
+    fprintf(f, "      \"pageTablePtr\": \"0x%016llX\"\n", (unsigned long long)slptptr);
+    fprintf(f, "    }\n");
+    fprintf(f, "  }\n");
+
+    fprintf(f, "}\n");
+    fclose(f);
+
+    printf("[+] VT-d config exported to: %s\n", filename);
+    return TRUE;
+}
+
+//=============================================================================
 // Main Entry Point
 //=============================================================================
 
@@ -938,6 +1085,32 @@ int main(int argc, char* argv[])
     printf("Intel VT-d Check Tool\n");
     printf("=====================\n");
     printf("For authorized security research only.\n\n");
+
+    // Check for --export mode: IntelVtdCheck.exe --export <bus_hex> <dev_hex> <func_hex>
+    BOOL exportMode = FALSE;
+    UINT32 exportBus = 0, exportDev = 0, exportFunc = 0;
+
+    if (argc >= 5 && strcmp(argv[1], "--export") == 0) {
+        exportBus = strtoul(argv[2], NULL, 16);
+        exportDev = strtoul(argv[3], NULL, 16);
+        exportFunc = strtoul(argv[4], NULL, 16);
+
+        if (exportBus > 255 || exportDev > 31 || exportFunc > 7) {
+            printf("[ERROR] Invalid BDF: %X:%X.%X (max FF:1F.7)\n",
+                   exportBus, exportDev, exportFunc);
+            return 1;
+        }
+
+        exportMode = TRUE;
+        printf("[*] Export mode: device %02X:%02X.%X -> vtd_config.json\n\n",
+               exportBus, exportDev, exportFunc);
+    } else if (argc >= 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
+        printf("Usage:\n");
+        printf("  IntelVtdCheck.exe                          Interactive mode\n");
+        printf("  IntelVtdCheck.exe --export <bus> <dev> <func>  Export to vtd_config.json\n");
+        printf("                                             (BDF in hex, e.g., 04 00 0)\n");
+        return 0;
+    }
 
     // Get DMAR table
     printf("[*] Retrieving DMAR ACPI table...\n");
@@ -954,6 +1127,14 @@ int main(int argc, char* argv[])
     }
 
     printf("[+] DMAR table retrieved: %lu bytes\n", dmarSize);
+
+    // Extract Host Address Width from DMAR header before parsing
+    // (ParseDmarTable prints it but doesn't return it)
+    UINT8 hostAddressWidth = 0;
+    if (dmarSize >= sizeof(DMAR_HEADER)) {
+        const PDMAR_HEADER dmarHeader = (PDMAR_HEADER)dmarData;
+        hostAddressWidth = dmarHeader->HostAddressWidth + 1;  // Stored as N-1
+    }
 
     // Parse DMAR table
     std::vector<DRHD_INFO> drhdList;
@@ -974,7 +1155,16 @@ int main(int argc, char* argv[])
 
     // Select DRHD
     UINT32 selectedIndex = 0;
-    if (drhdList.size() > 1) {
+    if (exportMode) {
+        // Auto-select: prefer INCLUDE_PCI_ALL DRHD
+        for (UINT32 i = 0; i < (UINT32)drhdList.size(); i++) {
+            if (drhdList[i].IncludesPciAll) {
+                selectedIndex = i;
+                break;
+            }
+        }
+        printf("[*] Auto-selected DRHD %u (INCLUDE_PCI_ALL)\n", selectedIndex);
+    } else if (drhdList.size() > 1) {
         printf("Enter DRHD index to query (0-%zu): ", drhdList.size() - 1);
         if (scanf_s("%u", &selectedIndex) != 1 || selectedIndex >= drhdList.size()) {
             printf("[!] Invalid selection, using index 0\n");
@@ -1002,7 +1192,23 @@ int main(int argc, char* argv[])
     // Display register snapshot
     DisplayRegisterSnapshot(&snapshot);
 
-    // Check if translation is enabled and we have a root table
+    // Export mode: write JSON and exit
+    if (exportMode) {
+        if (!(snapshot.GlobalStatus & VTD_GSTS_TES) || snapshot.RootTableAddr == 0) {
+            printf("[ERROR] VT-d translation not enabled or no root table\n");
+            return 1;
+        }
+
+        if (!ExportVtdConfig("vtd_config.json", hostAddressWidth, &selectedDrhd,
+                             &snapshot, (UINT8)exportBus, (UINT8)exportDev, (UINT8)exportFunc)) {
+            return 1;
+        }
+
+        printf("[+] Done.\n");
+        return 0;
+    }
+
+    // Interactive mode: device lookup
     if ((snapshot.GlobalStatus & VTD_GSTS_TES) && snapshot.RootTableAddr != 0) {
         printf("\n[?] Look up a specific device's VT-d mapping? (y/n): ");
         char choice = 0;
