@@ -115,6 +115,8 @@ static bool g_serverRunning = false;
 // Cached expiration timestamp (retrieved at startup, used by socket handler)
 static int64_t g_cachedExpirationTimestamp = 0;
 
+static const uint64_t rootTableBaseFromKernelDriver = 0x165000;
+
 //-----------------------------------------------------------------------------
 // Device Config
 //-----------------------------------------------------------------------------
@@ -444,6 +446,11 @@ static void DetectWorkerThread() {
     config.verbose = true;
     config.cpuType = DMAReaper::CpuType::Intel;
     config.ramSizeGB = g_deviceConfig.ramSizeGB;
+    // Copy memory map for safe page table allocation (replace, not append)
+    config.memoryMap.clear();
+    for (const auto& range : g_deviceConfig.memoryMap) {
+        config.memoryMap.push_back({range.start, range.end});
+    }
     reaper.SetConfig(config);
     reaper.SetLogCallback(OnLogMessage, nullptr);
 
@@ -524,6 +531,11 @@ static void StartWorkerThread() {
     config.verbose = true;
     config.cpuType = DMAReaper::CpuType::Intel;
     config.ramSizeGB = g_deviceConfig.ramSizeGB;
+    // Copy memory map for safe page table allocation (replace, not append)
+    config.memoryMap.clear();
+    for (const auto& range : g_deviceConfig.memoryMap) {
+        config.memoryMap.push_back({range.start, range.end});
+    }
     reaper.SetConfig(config);
     reaper.SetLogCallback(OnLogMessage, nullptr);
 
@@ -536,22 +548,11 @@ static void StartWorkerThread() {
         return;
     }
 
-    uint64_t mmioBase = reaper.FindIommuMmioBase();
-    if (mmioBase == 0) {
-        LogToFile("[-] ERROR: IOMMU not found\n");
-        LogToUI(L"未找到IOMMU\r\n");
-        reaper.Close();
-        EncryptAndSaveLog();
-        g_running = false;
-        PostMessage(g_hWnd, WM_OPERATION_DONE, OP_START_FAILED, 0);
-        return;
-    }
-
     uint16_t deviceId = ((g_deviceConfig.bus & 0xFF) << 8) |
                         ((g_deviceConfig.device & 0x1F) << 3) |
                         (g_deviceConfig.function & 0x07);
 
-    bool success = reaper.PreemptiveProtect(mmioBase, deviceId);
+    bool success = reaper.PreemptiveProtect(rootTableBaseFromKernelDriver, deviceId);
     reaper.Close();
 
     if (success) {
@@ -724,6 +725,11 @@ static void DiagnoseWorkerThread() {
     config.verbose = true;
     config.cpuType = DMAReaper::CpuType::Intel;
     config.ramSizeGB = g_deviceConfig.ramSizeGB;
+    // Copy memory map for safe page table allocation (replace, not append)
+    config.memoryMap.clear();
+    for (const auto& range : g_deviceConfig.memoryMap) {
+        config.memoryMap.push_back({range.start, range.end});
+    }
     reaper.SetConfig(config);
     reaper.SetLogCallback(OnLogMessage, nullptr);
 

@@ -247,6 +247,12 @@ public:
     //-------------------------------------------------------------------------
     enum class CpuType { Auto = 0, Intel = 1, AMD = 2 };
 
+    // Physical memory range (from OS memory map)
+    struct MemoryRange {
+        uint64_t start;
+        uint64_t end;  // exclusive
+    };
+
     struct Config {
         bool verbose = false;
         int intensity = 3;
@@ -254,6 +260,10 @@ public:
         uint64_t maxAddr = RAM_SIZE;
         CpuType cpuType = CpuType::Intel;
         uint64_t ramSizeGB = 64;
+
+        // Physical memory map (RAM ranges from OS)
+        // Gaps between ranges are MMIO/reserved - safe for page tables
+        std::vector<MemoryRange> memoryMap;
     };
 
     //-------------------------------------------------------------------------
@@ -295,27 +305,13 @@ public:
     //-------------------------------------------------------------------------
     // Core Operations
     //-------------------------------------------------------------------------
-
-    // Find IOMMU MMIO base address by scanning for DMAR ACPI table
-    uint64_t FindIommuMmioBase();
-
-    // Get Root Table base address from IOMMU MMIO registers
-    uint64_t GetRootTableBase(uint64_t mmioBase);
-
-    // Scan RAM for Root Table (fallback when MMIO registers are inaccessible)
-    // Searches for 4KB-aligned 256-entry structure with valid entries pointing to Context Tables
-    uint64_t ScanForRootTable();
-
     // Check if FPGA reports its own bus:dev:fn via USB (no DMA needed)
     // Returns true if available, fills outDeviceId with (bus<<8)|(dev<<3)|func
     bool TryGetFpgaDeviceId(uint16_t* outDeviceId);
 
     // Apply identity-mapped page tables to device
     // This gives the device full read+write access to all RAM
-    bool PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId);
-
-    // Diagnostic scan - read-only, no modifications
-    bool DiagnosticScan(uint64_t mmioBase, uint16_t targetDeviceId);
+    bool PreemptiveProtect(uint64_t rootTableBase, uint16_t deviceId);
 
     //-------------------------------------------------------------------------
     // Memory Access (public for diagnostics)
@@ -340,13 +336,6 @@ private:
     void LogVerbose(const char* fmt, ...);
 
     //-------------------------------------------------------------------------
-    // ACPI Table Search
-    //-------------------------------------------------------------------------
-    uint64_t ScanForDmarTable(int maxAttempts = 3);
-    uint64_t FindDmarFromRsdp(uint64_t rsdpAddr);
-    uint64_t FindAcpiVendorTable(uint64_t efiSystemTableAddr);
-
-    //-------------------------------------------------------------------------
     // Root / Context Table Entry Operations
     //-------------------------------------------------------------------------
     bool ReadRootTableEntry(uint64_t rootTableBase, uint8_t bus, INTEL_ROOT_TABLE_ENTRY& rte);
@@ -357,39 +346,9 @@ private:
     //-------------------------------------------------------------------------
     // Page Table Construction
     //-------------------------------------------------------------------------
-    uint64_t FindUnusedPhysicalMemory();
+    uint64_t FindMemoryInReservedGaps(uint64_t requiredSize);
+    uint64_t FindMemoryInRangeTail(uint64_t requiredSize);
     uint64_t BuildIdentityPageTables(uint64_t baseAddr);
-
-    //-------------------------------------------------------------------------
-    // Intel VT-d Scanning
-    //-------------------------------------------------------------------------
-    bool ScanRootTable(uint64_t rootTableBase);
-    bool AnalyzePageTableRanges(uint64_t pageTableRoot, int level);
-
-    // Verification helpers
-    bool VerifyPageTables(uint64_t pageTableRoot, int numGbToMap);
-    bool IsAlreadyConfigured(uint64_t rootTableBase, uint16_t deviceId, uint64_t mmioBase);
-
-    //-------------------------------------------------------------------------
-    // IOMMU Capability & Invalidation
-    //-------------------------------------------------------------------------
-
-    // Read and cache IOMMU capabilities (CAP, ECAP, GSTS)
-    // Must be called before any invalidation method
-    bool ReadIommuCapabilities(uint64_t mmioBase);
-
-    // Full invalidation: context-cache + IOTLB, auto-selects QI or register path
-    bool InvalidateVtdCaches(uint64_t mmioBase);
-
-    // Register-based invalidation (used when QI is not enabled)
-    bool InvalidateContextCacheViaReg(uint64_t mmioBase);
-    bool InvalidateIotlbViaReg(uint64_t mmioBase);
-
-    // Queued Invalidation (used when QI is enabled)
-    bool InvalidateViaQueuedInvalidation(uint64_t mmioBase);
-
-    // Write-buffer flush (needed when CAP.RWBF is set)
-    bool WriteBufferFlush(uint64_t mmioBase);
 
 private:
     HANDLE m_hLC = nullptr;

@@ -15,6 +15,7 @@
 #include <cstdarg>
 #include <cstring>
 #include <stdexcept>
+#include <algorithm>
 
 //-----------------------------------------------------------------------------
 // Lifecycle Management
@@ -201,565 +202,6 @@ static bool SafeDmaRead(HANDLE hLC, uint64_t addr, DWORD size, uint8_t* buffer) 
 }
 
 //-----------------------------------------------------------------------------
-// ACPI Table Search
-//-----------------------------------------------------------------------------
-
-uint64_t DMAReaper::FindAcpiVendorTable(uint64_t efiSystemTableAddr) {
-    uint8_t efiData[0x80];
-    if (!ReadBytes(efiSystemTableAddr, sizeof(efiData), efiData)) {
-        return 0;
-    }
-
-    uint64_t numTableEntries = *(uint64_t*)(efiData + 0x68);
-    uint64_t configTablePtr = *(uint64_t*)(efiData + 0x70);
-
-    if (numTableEntries == 0 || numTableEntries > 100 || configTablePtr == 0) {
-        return 0;
-    }
-
-    for (uint64_t i = 0; i < numTableEntries; i++) {
-        EFI_CONFIGURATION_TABLE entry;
-        if (!ReadBytes(configTablePtr + i * sizeof(entry), sizeof(entry), (uint8_t*)&entry)) {
-            continue;
-        }
-
-        if (memcmp(entry.VendorGuid, ACPI20_GUID, sizeof(ACPI20_GUID)) == 0) {
-            return entry.VendorTable;
-        }
-    }
-    return 0;
-}
-
-uint64_t DMAReaper::FindDmarFromRsdp(uint64_t rsdpAddr) {
-    ACPI_RSDP rsdp;
-    if (!ReadBytes(rsdpAddr, sizeof(rsdp), (uint8_t*)&rsdp)) {
-        return 0;
-    }
-
-    uint64_t xsdtAddr = (rsdp.Revision >= 2) ? rsdp.XsdtAddress : rsdp.RsdtAddress;
-    if (xsdtAddr == 0) return 0;
-
-    ACPI_TABLE_HEADER xsdtHeader;
-    if (!ReadBytes(xsdtAddr, sizeof(xsdtHeader), (uint8_t*)&xsdtHeader)) {
-        return 0;
-    }
-
-    size_t entrySize = (rsdp.Revision >= 2) ? 8 : 4;
-    size_t numEntries = (xsdtHeader.Length - sizeof(ACPI_TABLE_HEADER)) / entrySize;
-
-    for (size_t i = 0; i < numEntries; i++) {
-        uint64_t tableAddr = 0;
-        uint64_t entryAddr = xsdtAddr + sizeof(ACPI_TABLE_HEADER) + i * entrySize;
-
-        if (entrySize == 8) {
-            if (!ReadBytes(entryAddr, 8, (uint8_t*)&tableAddr)) continue;
-        } else {
-            uint32_t addr32 = 0;
-            if (!ReadBytes(entryAddr, 4, (uint8_t*)&addr32)) continue;
-            tableAddr = addr32;
-        }
-
-        if (tableAddr == 0) continue;
-
-        char sig[5] = {0};
-        if (!ReadBytes(tableAddr, 4, (uint8_t*)sig)) continue;
-
-        if (memcmp(sig, "DMAR", 4) == 0) {
-            return tableAddr;
-        }
-    }
-    return 0;
-}
-
-uint64_t DMAReaper::ScanForDmarTable(int maxAttempts) {
-    LogVerbose("[*] Scanning for DMAR table...\n");
-    m_seenCandidates.clear();
-
-    for (uint64_t baseAddr = m_config.minAddr; baseAddr < m_config.maxAddr; baseAddr += PAGE_SIZE * BATCH_SIZE) {
-        std::vector<uint64_t> batchAddrs;
-        for (uint32_t i = 0; i < BATCH_SIZE; i++) {
-            uint64_t addr = baseAddr + i * PAGE_SIZE;
-            if (addr < m_config.maxAddr) {
-                batchAddrs.push_back(addr);
-            }
-        }
-        if (batchAddrs.empty()) break;
-
-        for (int attempt = 0; attempt < maxAttempts; attempt++) {
-            PPMEM_SCATTER ppMEMs = nullptr;
-            if (!LcAllocScatter1((DWORD)batchAddrs.size(), &ppMEMs)) continue;
-
-            for (size_t i = 0; i < batchAddrs.size(); i++) {
-                ppMEMs[i]->qwA = batchAddrs[i];
-            }
-
-            LcReadScatter(m_hLC, (DWORD)batchAddrs.size(), ppMEMs);
-
-            for (size_t i = 0; i < batchAddrs.size(); i++) {
-                if (!ppMEMs[i]->f || ppMEMs[i]->cb < 8) continue;
-
-                uint64_t addr = ppMEMs[i]->qwA;
-                uint8_t* data = ppMEMs[i]->pb;
-                DWORD dataLen = ppMEMs[i]->cb;
-
-                for (DWORD offset = 0; offset + 8 <= dataLen; offset++) {
-                    if (offset + 4 <= dataLen && memcmp(data + offset, "DMAR", 4) == 0) {
-                        uint64_t absAddr = addr + offset;
-                        if (m_seenCandidates.count(absAddr) == 0) {
-                            m_seenCandidates.insert(absAddr);
-                            if (offset + sizeof(ACPI_TABLE_HEADER) <= dataLen) {
-                                ACPI_TABLE_HEADER* hdr = (ACPI_TABLE_HEADER*)(data + offset);
-                                if (hdr->Length >= sizeof(DMAR_HEADER) && hdr->Length < 0x10000) {
-                                    m_dmarTableAddr = absAddr;
-                                    LcMemFree(ppMEMs);
-                                    return absAddr;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            LcMemFree(ppMEMs);
-        }
-    }
-    return 0;
-}
-
-//-----------------------------------------------------------------------------
-// IOMMU Discovery & Root Table Location
-//-----------------------------------------------------------------------------
-
-uint64_t DMAReaper::FindIommuMmioBase() {
-    LogUI("[*] 查找关键数据...\n");
-    LogVerbose("[*] Searching for Intel VT-d MMIO base...\n");
-
-    uint64_t tableAddr = ScanForDmarTable(m_config.intensity);
-    if (tableAddr == 0) {
-        LogUI("[-] 查找关键数据失败 - 1\n");
-        LogVerbose("[-] Failed to find DMAR ACPI table\n");
-        return 0;
-    }
-
-    LogVerbose("[+] Detected Intel VT-d (DMAR)\n");
-
-    DMAR_HEADER dmarHeader;
-    if (!ReadBytes(m_dmarTableAddr, sizeof(dmarHeader), (uint8_t*)&dmarHeader)) {
-        LogVerbose("[-] Failed to read DMAR header\n");
-        return 0;
-    }
-
-    LogVerbose("[+] DMAR table at: 0x%016llX (Length: %u)\n", m_dmarTableAddr, dmarHeader.Header.Length);
-
-    if (dmarHeader.Header.Length <= sizeof(DMAR_HEADER)) {
-        LogVerbose("[-] Invalid DMAR table length\n");
-        return 0;
-    }
-
-    LogVerbose("[+] Host Address Width: %d bits\n", dmarHeader.HostAddressWidth + 1);
-
-    std::vector<uint8_t> tableData(dmarHeader.Header.Length);
-    if (!ReadBytes(m_dmarTableAddr, dmarHeader.Header.Length, tableData.data())) {
-        LogVerbose("[-] Failed to read full DMAR table\n");
-        return 0;
-    }
-
-    // Find first DRHD structure
-    size_t offset = sizeof(DMAR_HEADER);
-    while (offset + 4 <= dmarHeader.Header.Length) {
-        uint16_t structType = *(uint16_t*)(tableData.data() + offset);
-        uint16_t structLength = *(uint16_t*)(tableData.data() + offset + 2);
-
-        if (structLength == 0) break;
-
-        if (structType == 0x0000 && offset + sizeof(DMAR_DRHD) <= dmarHeader.Header.Length) {
-            DMAR_DRHD* drhd = (DMAR_DRHD*)(tableData.data() + offset);
-            LogUI("[+] IOMMU 找到\n");
-            LogVerbose("[+] Found DRHD: Segment=%d, Flags=0x%02X\n", drhd->Segment, drhd->Flags);
-            LogVerbose("[+] Intel VT-d MMIO Base: 0x%016llX\n", drhd->RegisterBase);
-            return drhd->RegisterBase;
-        }
-
-        offset += structLength;
-    }
-
-    LogUI("[-] IOMMU 无配置\n");
-    LogVerbose("[-] No DRHD structure found in DMAR table\n");
-    return 0;
-}
-
-uint64_t DMAReaper::GetRootTableBase(uint64_t mmioBase) {
-    try {
-        uint64_t rtaddr = ReadU64(mmioBase + INTEL_VTD_MMIO::RTADDR_REG);
-        return rtaddr & 0xFFFFFFFFFFFFF000ULL;
-    } catch (const std::exception& e) {
-        LogVerbose("[-] Failed to read RTADDR_REG from MMIO 0x%016llX: %s\n", mmioBase, e.what());
-        LogVerbose("    IOMMU MMIO registers may not be accessible via DMA.\n");
-        LogVerbose("    This happens when the FPGA cannot read hardware MMIO regions.\n");
-        return 0;
-    }
-}
-
-/**
- * @brief Scans RAM for the Root Table when MMIO is not accessible
- *
- * The Root Table is a 4KB structure (256 entries × 16 bytes) that's 4KB-aligned.
- * Each valid entry points to a Context Table (also 4KB-aligned).
- *
- * Heuristics:
- * - Must have 1-32 valid entries (Present bit set)
- * - Context Table Pointers must be reasonable (not zero, not MMIO range)
- * - First CTP must be readable to confirm it's actually a Context Table
- */
-uint64_t DMAReaper::ScanForRootTable() {
-    LogVerbose("[*] Scanning RAM for Root Table (4KB-aligned, 256 entries)...\n");
-    LogVerbose("    This may take 30-60 seconds...\n");
-
-    const uint64_t searchStart = 0x10000;        // 64KB
-    const uint64_t searchEnd   = 0x100000000ULL; // 4GB
-    const uint64_t stride      = 0x1000;         // 4KB
-    const size_t   rtSize      = 256 * 16;       // 4KB
-
-    uint64_t candidatesChecked = 0;
-    uint64_t candidatesWithValidEntries = 0;
-
-    for (uint64_t addr = searchStart; addr < searchEnd; addr += stride) {
-        candidatesChecked++;
-
-        if (candidatesChecked % 25600 == 0) {  // Progress every 100MB
-            LogVerbose("    Scanned %llu MB...\n", (addr - searchStart) / (1024 * 1024));
-        }
-
-        std::vector<uint8_t> page(rtSize);
-        if (!SafeDmaRead(m_hLC, addr, (DWORD)rtSize, page.data())) {
-            continue;
-        }
-
-        uint64_t* entries = reinterpret_cast<uint64_t*>(page.data());
-
-        int validEntries = 0;
-        int validEntriesWithGoodCtp = 0;
-
-        for (int bus = 0; bus < 256; bus++) {
-            uint64_t rte_lo = entries[bus * 2 + 0];
-
-            if ((rte_lo & 1) == 0) continue;  // Not present
-
-            validEntries++;
-
-            uint64_t ctp = rte_lo & 0xFFFFFFFFFFFFF000ULL;
-
-            // Context Table Pointer sanity checks
-            if (ctp == 0 || ctp >= 0xF0000000) {
-                continue;  // Invalid (zero or MMIO range)
-            }
-
-            validEntriesWithGoodCtp++;
-        }
-
-        // Root Table typically has 1-32 valid entries
-        if (validEntries >= 1 && validEntries <= 32 && validEntriesWithGoodCtp >= 1) {
-            candidatesWithValidEntries++;
-
-            // Verify first CTP is readable
-            uint64_t firstValidCtp = 0;
-            for (int bus = 0; bus < 256; bus++) {
-                uint64_t rte_lo = entries[bus * 2 + 0];
-                if ((rte_lo & 1) != 0) {
-                    firstValidCtp = rte_lo & 0xFFFFFFFFFFFFF000ULL;
-                    break;
-                }
-            }
-
-            if (firstValidCtp != 0) {
-                std::vector<uint8_t> ctSample(64);
-                if (SafeDmaRead(m_hLC, firstValidCtp, 64, ctSample.data())) {
-                    LogVerbose("[+] Found candidate Root Table at 0x%016llX\n", addr);
-                    LogVerbose("    Valid entries: %d, Valid with good CTP: %d\n",
-                               validEntries, validEntriesWithGoodCtp);
-                    LogVerbose("    First CTP: 0x%016llX (readable)\n", firstValidCtp);
-                    LogVerbose("    Candidates checked: %llu, with valid entries: %llu\n",
-                               candidatesChecked, candidatesWithValidEntries);
-                    return addr;
-                }
-            }
-        }
-    }
-
-    LogVerbose("[-] Root Table not found in RAM range 0x%llX-0x%llX\n", searchStart, searchEnd);
-    LogVerbose("    Candidates checked: %llu, with valid entries: %llu\n",
-               candidatesChecked, candidatesWithValidEntries);
-    return 0;
-}
-
-//-----------------------------------------------------------------------------
-// IOMMU Capability Reading & Cache Invalidation
-//-----------------------------------------------------------------------------
-
-bool DMAReaper::ReadIommuCapabilities(uint64_t mmioBase) {
-    LogVerbose("[*] Reading IOMMU capabilities...\n");
-
-    try {
-        uint32_t ver = ReadU32(mmioBase + INTEL_VTD_MMIO::VER_REG);
-        LogVerbose("    VER: 0x%08X (Major=%d, Minor=%d)\n",
-                   ver, (ver >> 4) & 0xF, ver & 0xF);
-
-        m_capReg = ReadU64(mmioBase + INTEL_VTD_MMIO::CAP_REG);
-        LogVerbose("    CAP: 0x%016llX\n", m_capReg);
-
-        uint32_t sagaw = INTEL_VTD_CAP::SAGAW(m_capReg);
-        m_rwbfRequired = INTEL_VTD_CAP::RWBF(m_capReg);
-        LogVerbose("         SAGAW=0x%X (", sagaw);
-        if (sagaw & 0x04) LogVerbose("48-bit ");
-        if (sagaw & 0x02) LogVerbose("39-bit ");
-        LogVerbose("), RWBF=%s\n", m_rwbfRequired ? "required" : "not required");
-
-        m_ecapReg = ReadU64(mmioBase + INTEL_VTD_MMIO::ECAP_REG);
-        LogVerbose("    ECAP: 0x%016llX\n", m_ecapReg);
-
-        uint32_t iro = INTEL_VTD_ECAP::IRO(m_ecapReg);
-        m_iotlbRegOffset = iro * 16;
-        bool qiSupported = INTEL_VTD_ECAP::QI(m_ecapReg);
-        bool coherent = INTEL_VTD_ECAP::C(m_ecapReg);
-        LogVerbose("          IRO=%u (IOTLB at MMIO+0x%X), QI=%s, Coherent=%s\n",
-                   iro, m_iotlbRegOffset,
-                   qiSupported ? "supported" : "not supported",
-                   coherent ? "yes" : "no");
-
-        m_gstsReg = ReadU32(mmioBase + INTEL_VTD_MMIO::GSTS_REG);
-        LogVerbose("    GSTS: 0x%08X\n", m_gstsReg);
-
-        m_translationEnabled = (m_gstsReg & INTEL_VTD_GSTS::TES) != 0;
-        m_qiEnabled = (m_gstsReg & INTEL_VTD_GSTS::QIES) != 0;
-        bool irEnabled = (m_gstsReg & INTEL_VTD_GSTS::IRES) != 0;
-
-        LogVerbose("          Translation=%s, QueuedInvalidation=%s, InterruptRemap=%s\n",
-                   m_translationEnabled ? "ENABLED" : "DISABLED",
-                   m_qiEnabled ? "ENABLED" : "DISABLED",
-                   irEnabled ? "ENABLED" : "DISABLED");
-
-        if (!m_translationEnabled) {
-            LogVerbose("[!] WARNING: VT-d Translation is NOT enabled!\n");
-        }
-
-        m_capsRead = true;
-        LogVerbose("[+] IOMMU capabilities read OK\n\n");
-        return true;
-
-    } catch (const std::exception& e) {
-        LogVerbose("[-] Failed to read IOMMU capabilities: %s\n", e.what());
-        m_capsRead = false;
-        return false;
-    }
-}
-
-bool DMAReaper::WriteBufferFlush(uint64_t mmioBase) {
-    if (!m_rwbfRequired) return true;
-
-    LogVerbose("    [WBF] Write-buffer flush...");
-    try {
-        uint32_t gsts = ReadU32(mmioBase + INTEL_VTD_MMIO::GSTS_REG);
-        WriteU32(mmioBase + INTEL_VTD_MMIO::GCMD_REG, gsts | INTEL_VTD_GCMD::WBF);
-
-        for (int i = 0; i < 1000; i++) {
-            uint32_t status = ReadU32(mmioBase + INTEL_VTD_MMIO::GSTS_REG);
-            if (!(status & INTEL_VTD_GSTS::WBFS)) {
-                LogVerbose(" done (%d polls)\n", i + 1);
-                return true;
-            }
-            Sleep(1);
-        }
-        LogVerbose(" TIMEOUT\n");
-        return false;
-    } catch (const std::exception& e) {
-        LogVerbose(" FAILED (MMIO not accessible: %s)\n", e.what());
-        return false;
-    }
-}
-
-bool DMAReaper::InvalidateContextCacheViaReg(uint64_t mmioBase) {
-    LogVerbose("    [CCMD] Register-based context-cache invalidation (global)...");
-
-    try {
-        // ICC=1 (bit 63), CIRG=01b (bits 62:61) = Global invalidation
-        uint64_t ccmdVal = (1ULL << 63) | (1ULL << 61);
-        WriteU64(mmioBase + INTEL_VTD_MMIO::CCMD_REG, ccmdVal);
-
-        for (int i = 0; i < 1000; i++) {
-            uint64_t ccmd = ReadU64(mmioBase + INTEL_VTD_MMIO::CCMD_REG);
-            if (!(ccmd & (1ULL << 63))) {
-                LogVerbose(" done (%d polls)\n", i + 1);
-                return true;
-            }
-            Sleep(1);
-        }
-        LogVerbose(" TIMEOUT (ICC stuck)\n");
-        return false;
-    } catch (const std::exception& e) {
-        LogVerbose(" FAILED (MMIO not accessible: %s)\n", e.what());
-        return false;
-    }
-}
-
-bool DMAReaper::InvalidateIotlbViaReg(uint64_t mmioBase) {
-    if (m_iotlbRegOffset == 0) {
-        LogVerbose("    [IOTLB] Skipped: IRO=0 (no IOTLB register)\n");
-        return false;
-    }
-
-    uint64_t iotlbAddr = mmioBase + m_iotlbRegOffset;
-    LogVerbose("    [IOTLB] Register-based IOTLB invalidation (global) at MMIO+0x%X...",
-               m_iotlbRegOffset);
-
-    try {
-        // IVT=1 (bit 63), IIRG=001b (bits 62:60) = Global
-        // DR=1 (bit 7), DW=1 (bit 6) = Drain Reads/Writes
-        uint64_t iotlbVal = (1ULL << 63) | (1ULL << 60) | (1ULL << 7) | (1ULL << 6);
-        WriteU64(iotlbAddr, iotlbVal);
-
-        for (int i = 0; i < 1000; i++) {
-            uint64_t status = ReadU64(iotlbAddr);
-            if (!(status & (1ULL << 63))) {
-                LogVerbose(" done (%d polls)\n", i + 1);
-                return true;
-            }
-            Sleep(1);
-        }
-        LogVerbose(" TIMEOUT (IVT stuck)\n");
-        return false;
-    } catch (const std::exception& e) {
-        LogVerbose(" FAILED (MMIO not accessible: %s)\n", e.what());
-        return false;
-    }
-}
-
-/**
- * @brief Invalidate via Queued Invalidation (QI) descriptors
- *
- * Submits two descriptors to the QI queue:
- * 1. Context-Cache invalidation (type=0x1, global)
- * 2. IOTLB invalidation (type=0x2, global, with drain)
- *
- * Then waits for IQH to catch up to IQT (all descriptors processed).
- */
-bool DMAReaper::InvalidateViaQueuedInvalidation(uint64_t mmioBase) {
-    LogVerbose("    [QI] Queued Invalidation path...\n");
-
-    try {
-        uint64_t iqa = ReadU64(mmioBase + INTEL_VTD_MMIO::IQA_REG);
-        uint64_t iqBase = iqa & 0xFFFFFFFFFFFFF000ULL;
-        uint32_t qs = (uint32_t)(iqa & 0x7);
-        uint32_t queueEntryCount = 1 << (qs + 8);
-        uint32_t queueSizeBytes = queueEntryCount * 16;
-
-        LogVerbose("         IQA=0x%016llX, Base=0x%016llX, QS=%u (%u entries, %u bytes)\n",
-                   iqa, iqBase, qs, queueEntryCount, queueSizeBytes);
-
-        if (iqBase == 0) {
-            LogVerbose("    [-] QI queue base is NULL, cannot use QI\n");
-            return false;
-        }
-
-        uint64_t iqt = ReadU64(mmioBase + INTEL_VTD_MMIO::IQT_REG);
-        uint32_t tailByteOff = (uint32_t)(iqt & 0x7FFF0ULL);
-        LogVerbose("         IQT=0x%016llX (tail byte offset=%u)\n", iqt, tailByteOff);
-
-        uint32_t queueMask = queueSizeBytes - 1;
-
-        // Context-Cache invalidation descriptor (global)
-        uint64_t cc_lo = 0x1 | (0x1 << 4);  // type=1, granularity=01b (global)
-        uint64_t cc_hi = 0;
-        LogVerbose("         Writing CC invalidation descriptor at queue offset %u\n", tailByteOff);
-        WriteU64(iqBase + tailByteOff, cc_lo);
-        WriteU64(iqBase + tailByteOff + 8, cc_hi);
-        tailByteOff = (tailByteOff + 16) & queueMask;
-
-        // IOTLB invalidation descriptor (global with drain)
-        uint64_t iotlb_lo = 0x2 | (0x1 << 4) | (1 << 6) | (1 << 7);  // type=2, global, DW, DR
-        uint64_t iotlb_hi = 0;
-        LogVerbose("         Writing IOTLB invalidation descriptor at queue offset %u\n", tailByteOff);
-        WriteU64(iqBase + tailByteOff, iotlb_lo);
-        WriteU64(iqBase + tailByteOff + 8, iotlb_hi);
-        tailByteOff = (tailByteOff + 16) & queueMask;
-
-        // Submit descriptors
-        LogVerbose("         Advancing IQT to offset %u\n", tailByteOff);
-        WriteU64(mmioBase + INTEL_VTD_MMIO::IQT_REG, (uint64_t)tailByteOff);
-
-        // Wait for IOMMU to process
-        LogVerbose("         Waiting for IOMMU to process descriptors...");
-        for (int i = 0; i < 2000; i++) {
-            uint64_t iqh = ReadU64(mmioBase + INTEL_VTD_MMIO::IQH_REG);
-            uint32_t headByteOff = (uint32_t)(iqh & 0x7FFF0ULL);
-            if (headByteOff == tailByteOff) {
-                LogVerbose(" done (%d polls)\n", i + 1);
-                return true;
-            }
-            Sleep(1);
-        }
-
-        uint32_t fsts = ReadU32(mmioBase + INTEL_VTD_MMIO::FSTS_REG);
-        LogVerbose(" TIMEOUT (FSTS=0x%08X)\n", fsts);
-
-        if (fsts & (1 << 4)) {
-            LogVerbose("    [!] IQE (Invalidation Queue Error) is set!\n");
-        }
-
-        return false;
-
-    } catch (const std::exception& e) {
-        LogVerbose("    [-] QI exception: %s\n", e.what());
-        return false;
-    }
-}
-
-/**
- * @brief Invalidate VT-d caches (dispatcher)
- *
- * Chooses between Queued Invalidation (QI) and register-based invalidation
- * based on GSTS.QIES. Falls back gracefully if preferred method fails.
- */
-bool DMAReaper::InvalidateVtdCaches(uint64_t mmioBase) {
-    LogVerbose("[*] Invalidating VT-d caches...\n");
-
-    if (!m_capsRead) {
-        LogVerbose("    [!] Capabilities not read, reading now...\n");
-        if (!ReadIommuCapabilities(mmioBase)) {
-            LogVerbose("    [-] Failed to read capabilities, attempting raw invalidation\n");
-            InvalidateContextCacheViaReg(mmioBase);
-            return false;
-        }
-    }
-
-    bool success = false;
-
-    if (m_qiEnabled) {
-        LogVerbose("    QI is enabled, using Queued Invalidation path\n");
-        success = InvalidateViaQueuedInvalidation(mmioBase);
-
-        if (!success) {
-            LogVerbose("    [!] QI failed, attempting register-based fallback\n");
-            bool ccOk = InvalidateContextCacheViaReg(mmioBase);
-            bool iotlbOk = InvalidateIotlbViaReg(mmioBase);
-            success = ccOk || iotlbOk;
-        }
-    } else {
-        LogVerbose("    QI not enabled, using register-based invalidation\n");
-        bool ccOk = InvalidateContextCacheViaReg(mmioBase);
-        bool iotlbOk = InvalidateIotlbViaReg(mmioBase);
-        success = ccOk && iotlbOk;
-    }
-
-    if (m_rwbfRequired) {
-        WriteBufferFlush(mmioBase);
-    }
-
-    LogVerbose("[%c] VT-d cache invalidation %s\n",
-               success ? '+' : '!',
-               success ? "completed" : "may have failed");
-    return success;
-}
-
-//-----------------------------------------------------------------------------
 // FPGA Device ID Query (zero-crash fast path via USB)
 //-----------------------------------------------------------------------------
 
@@ -778,99 +220,250 @@ bool DMAReaper::TryGetFpgaDeviceId(uint16_t* outDeviceId) {
 //-----------------------------------------------------------------------------
 
 /**
- * @brief Find unused physical memory for page tables and context table
+ * @brief Find safe memory in gaps between OS RAM ranges (search from END)
  *
- * Searches high memory (4GB+) and near top of RAM for regions that are
- * all-zero or all-FF (likely unused/unmapped). Falls back to 75% of RAM.
+ * The memory map from the OS shows RAM ranges. Gaps between these ranges are
+ * MMIO regions or reserved memory that the OS will never allocate from.
+ * This makes them safe for our page tables.
+ *
+ * IMPORTANT: We search from the END of each gap because:
+ * - MMIO devices typically map at lower addresses in reserved regions
+ * - The end of the gap (just before next RAM range) is safer
+ *
+ * Example memory map:
+ *   RAM: 0x00000000 - 0x0009FFFF (640 KB)
+ *   GAP: 0x000A0000 - 0x000FFFFF (384 KB) <- Legacy video/BIOS, reserved
+ *   RAM: 0x00100000 - 0x34593000 (836 MB)
+ *   GAP: 0x35FCA000 - 0x39FFF000 (64 MB)  <- We use END of this gap
+ *   GAP: 0x3A000000 - 0x100000000 (3 GB)  <- Large PCI MMIO region
+ *   RAM: 0x100000000 - ...
+ *
+ * @param requiredSize Size needed in bytes (should be page-aligned)
+ * @return Physical address in a reserved gap (from END), or 0 if not found
  */
-uint64_t DMAReaper::FindUnusedPhysicalMemory() {
-    LogVerbose("[*] Searching for unused physical memory region...\n");
-
-    const uint64_t REGION_SIZE = 0x200000;  // 2MB
-
-    uint64_t ramSizeBytes = m_config.ramSizeGB * (1ULL << 30);
-    if (ramSizeBytes < (4ULL << 30)) {
-        ramSizeBytes = 16ULL << 30;
+uint64_t DMAReaper::FindMemoryInReservedGaps(uint64_t requiredSize) {
+    if (m_config.memoryMap.empty()) {
+        LogVerbose("[!] No memory map available, cannot find reserved gaps\n");
+        return 0;
     }
 
-    // Strategy 1: High memory (4GB to RAM_SIZE - 1GB)
-    uint64_t highStart = 4ULL << 30;
-    uint64_t highEnd = ramSizeBytes - (1ULL << 30);
+    LogVerbose("[*] Searching for safe memory in reserved gaps (from END)...\n");
+    LogVerbose("    Memory map has %zu ranges\n", m_config.memoryMap.size());
+    LogVerbose("    Required size: 0x%llX (%llu KB)\n", requiredSize, requiredSize / 1024);
 
-    LogVerbose("[*] Searching high memory (0x%llX - 0x%llX)...\n", highStart, highEnd);
+    const uint64_t FOUR_GB = 0x100000000ULL;
+    const uint64_t ONE_MB = 0x100000ULL;
+    const uint64_t MIN_GAP_SIZE = 100ULL * 1024 * 1024;  // 100MB minimum
 
-    for (uint64_t addr = highStart; addr < highEnd; addr += REGION_SIZE) {
-        bool regionFree = true;
+    // Sort ranges by start address (in case they're not sorted)
+    std::vector<MemoryRange> sortedRanges = m_config.memoryMap;
+    std::sort(sortedRanges.begin(), sortedRanges.end(),
+              [](const MemoryRange& a, const MemoryRange& b) {
+                  return a.start < b.start;
+              });
 
-        for (uint64_t offset = 0; offset < REGION_SIZE && regionFree; offset += 0x40000) {
-            uint64_t checkAddr = addr + offset;
-            uint8_t sample[64];
+    // Print memory map and gaps for debugging
+    LogVerbose("    Memory map (sorted) with gaps:\n");
+    for (size_t i = 0; i < sortedRanges.size(); i++) {
+        // Print gap before this range
+        uint64_t gapStart, gapEnd;
+        if (i == 0) {
+            gapStart = 0;
+            gapEnd = sortedRanges[i].start;
+        } else {
+            gapStart = sortedRanges[i - 1].end;
+            gapEnd = sortedRanges[i].start;
+        }
+        if (gapEnd > gapStart) {
+            uint64_t gapSize = gapEnd - gapStart;
+            LogVerbose("      GAP: 0x%016llX - 0x%016llX (%.1f MB)%s\n",
+                       gapStart, gapEnd, gapSize / (1024.0 * 1024.0),
+                       gapSize >= MIN_GAP_SIZE ? " <-- CANDIDATE (>100MB)" : "");
+        }
+        // Print RAM range
+        LogVerbose("      [%zu] 0x%016llX - 0x%016llX (%.1f MB) RAM\n",
+                   i, sortedRanges[i].start, sortedRanges[i].end,
+                   (sortedRanges[i].end - sortedRanges[i].start) / (1024.0 * 1024.0));
+    }
 
-            if (!ReadBytes(checkAddr, sizeof(sample), sample)) {
-                regionFree = false;
+    // Collect all gaps >= 100MB (large reserved regions only)
+    struct GapInfo {
+        uint64_t start;
+        uint64_t end;
+        uint64_t size;
+    };
+    std::vector<GapInfo> candidateGaps;
+
+    for (size_t i = 1; i < sortedRanges.size(); i++) {
+        uint64_t gapStart = sortedRanges[i - 1].end;
+        uint64_t gapEnd = sortedRanges[i].start;
+
+        if (gapEnd <= gapStart) continue;
+
+        uint64_t gapSize = gapEnd - gapStart;
+
+        // Only consider gaps >= 100MB (large reserved regions, safer)
+        if (gapSize >= MIN_GAP_SIZE) {
+            candidateGaps.push_back({gapStart, gapEnd, gapSize});
+        }
+    }
+
+    if (candidateGaps.empty()) {
+        LogVerbose("[-] No gaps >= 100MB found\n");
+        return 0;
+    }
+
+    LogVerbose("[*] Found %zu candidate gaps >= 100MB\n", candidateGaps.size());
+
+    // Strategy 1: Prefer gaps below 4GB, allocate from END
+    LogVerbose("[*] Strategy 1: Looking for gaps below 4GB (allocate from END)...\n");
+
+    for (const auto& gap : candidateGaps) {
+        // Check if gap is below 4GB
+        if (gap.start >= FOUR_GB) continue;
+
+        // Skip if gap starts below 1MB (legacy area)
+        uint64_t effectiveStart = (gap.start < ONE_MB) ? ONE_MB : gap.start;
+        if (effectiveStart >= gap.end) continue;
+
+        uint64_t effectiveSize = gap.end - effectiveStart;
+        if (effectiveSize < requiredSize) continue;
+
+        // Allocate from END of gap (align down to page boundary)
+        uint64_t alignedAddr = (gap.end - requiredSize) & ~0xFFFULL;
+
+        // Make sure we don't go below effectiveStart
+        if (alignedAddr < effectiveStart) continue;
+
+        LogVerbose("[+] Found gap: 0x%016llX - 0x%016llX (%.1f MB)\n",
+                   gap.start, gap.end, gap.size / (1024.0 * 1024.0));
+        LogVerbose("[+] Using address from END: 0x%016llX\n", alignedAddr);
+        return alignedAddr;
+    }
+
+    // Strategy 2: Look for gaps anywhere (above 4GB), allocate from END
+    LogVerbose("[*] Strategy 2: Looking for gaps above 4GB (allocate from END)...\n");
+
+    for (const auto& gap : candidateGaps) {
+        if (gap.size < requiredSize) continue;
+
+        // Allocate from END of gap
+        uint64_t alignedAddr = (gap.end - requiredSize) & ~0xFFFULL;
+
+        if (alignedAddr < gap.start) continue;
+
+        LogVerbose("[+] Found gap: 0x%016llX - 0x%016llX (%.1f MB)\n",
+                   gap.start, gap.end, gap.size / (1024.0 * 1024.0));
+        LogVerbose("[+] Using address from END: 0x%016llX\n", alignedAddr);
+        return alignedAddr;
+    }
+
+    LogVerbose("[-] No suitable gap found in memory map\n");
+    return 0;
+}
+
+/**
+ * @brief Find unused memory at the tail of medium-sized RAM ranges
+ *
+ * Strategy: OS typically allocates from the beginning of RAM ranges,
+ * so the tail (end) of a range is more likely to be unused.
+ *
+ * We prefer medium-sized ranges (10MB - 1GB) because:
+ * - Too small (<10MB): No room for page tables
+ * - Too large (>1GB): Usually the main RAM, heavily used
+ * - Medium (10MB-1GB): Often firmware/driver reserved ranges with unused tail
+ *
+ * @param requiredSize Size needed in bytes
+ * @return Physical address in unused tail, or 0 if not found
+ */
+uint64_t DMAReaper::FindMemoryInRangeTail(uint64_t requiredSize) {
+    if (m_config.memoryMap.empty()) {
+        LogVerbose("[!] No memory map available\n");
+        return 0;
+    }
+
+    LogVerbose("[*] Searching for unused memory at tail of RAM ranges...\n");
+    LogVerbose("    Required size: 0x%llX (%llu KB)\n", requiredSize, requiredSize / 1024);
+
+    const uint64_t TEN_MB = 10ULL * 1024 * 1024;
+    const uint64_t ONE_GB = 1ULL * 1024 * 1024 * 1024;
+    const uint64_t PAGE_SIZE = 0x1000;
+
+    // Collect qualifying ranges (10MB < size < 1GB)
+    std::vector<MemoryRange> qualifyingRanges;
+    for (const auto& range : m_config.memoryMap) {
+        uint64_t rangeSize = range.end - range.start;
+        if (rangeSize > TEN_MB && rangeSize < ONE_GB) {
+            qualifyingRanges.push_back(range);
+            LogVerbose("    Qualifying range: 0x%016llX - 0x%016llX (%.1f MB)\n",
+                       range.start, range.end, rangeSize / (1024.0 * 1024.0));
+        }
+    }
+
+    if (qualifyingRanges.empty()) {
+        LogVerbose("[-] No qualifying RAM ranges (10MB < size < 1GB)\n");
+        return 0;
+    }
+
+    LogVerbose("[*] Found %zu qualifying ranges, searching tails...\n", qualifyingRanges.size());
+
+    // Search each qualifying range from tail to start
+    for (const auto& range : qualifyingRanges) {
+        uint64_t rangeSize = range.end - range.start;
+
+        // Start from the tail, aligned to page boundary
+        uint64_t searchStart = (range.end - requiredSize) & ~(PAGE_SIZE - 1);
+        uint64_t searchEnd = range.start + (rangeSize / 2);  // Only search upper half
+
+        if (searchStart < searchEnd) {
+            LogVerbose("    Range too small for tail search\n");
+            continue;
+        }
+
+        LogVerbose("    Searching range 0x%llX tail: 0x%llX -> 0x%llX\n",
+                   range.start, searchStart, searchEnd);
+
+        // Search backwards from tail
+        for (uint64_t addr = searchStart; addr >= searchEnd; addr -= PAGE_SIZE) {
+            // Check if this region is unused (all zeros)
+            bool regionFree = true;
+
+            // Sample multiple points in the required region
+            for (uint64_t offset = 0; offset < requiredSize && regionFree; offset += PAGE_SIZE * 4) {
+                uint8_t sample[64];
+                if (!ReadBytes(addr + offset, sizeof(sample), sample)) {
+                    regionFree = false;
+                    break;
+                }
+
+                // Check if all zeros
+                bool allZero = true;
+                for (size_t i = 0; i < sizeof(sample); i++) {
+                    if (sample[i] != 0x00) {
+                        allZero = false;
+                        break;
+                    }
+                }
+
+                if (!allZero) {
+                    regionFree = false;
+                }
+            }
+
+            if (regionFree) {
+                LogVerbose("[+] Found unused tail memory at 0x%016llX\n", addr);
+                return addr;
+            }
+
+            // Don't search forever - limit iterations
+            if ((searchStart - addr) > 0x1000000) {  // Max 16MB search
                 break;
             }
-
-            bool allZero = true;
-            bool allFF = true;
-            for (size_t i = 0; i < sizeof(sample); i++) {
-                if (sample[i] != 0x00) allZero = false;
-                if (sample[i] != 0xFF) allFF = false;
-            }
-
-            if (!allZero && !allFF) {
-                regionFree = false;
-            }
-        }
-
-        if (regionFree) {
-            LogVerbose("[+] Found unused region at 0x%016llX (size: 0x%llX)\n", addr, REGION_SIZE);
-            return addr;
         }
     }
 
-    // Strategy 2: Near top of RAM
-    uint64_t topStart = ramSizeBytes - (512ULL << 20);
-    uint64_t topEnd = ramSizeBytes - (256ULL << 20);
-
-    LogVerbose("[*] Searching near top of RAM (0x%llX - 0x%llX)...\n", topStart, topEnd);
-
-    for (uint64_t addr = topStart; addr < topEnd; addr += REGION_SIZE) {
-        bool regionFree = true;
-
-        for (uint64_t offset = 0; offset < REGION_SIZE && regionFree; offset += 0x40000) {
-            uint64_t checkAddr = addr + offset;
-            uint8_t sample[64];
-
-            if (!ReadBytes(checkAddr, sizeof(sample), sample)) {
-                regionFree = false;
-                break;
-            }
-
-            bool allZero = true;
-            bool allFF = true;
-            for (size_t i = 0; i < sizeof(sample); i++) {
-                if (sample[i] != 0x00) allZero = false;
-                if (sample[i] != 0xFF) allFF = false;
-            }
-
-            if (!allZero && !allFF) {
-                regionFree = false;
-            }
-        }
-
-        if (regionFree) {
-            LogVerbose("[+] Found unused region at 0x%016llX (size: 0x%llX)\n", addr, REGION_SIZE);
-            return addr;
-        }
-    }
-
-    // Fallback: 75% of RAM
-    uint64_t fallbackAddr = (ramSizeBytes * 3) / 4;
-    fallbackAddr &= ~(REGION_SIZE - 1);
-
-    LogVerbose("[!] No clearly unused region found, using fallback: 0x%016llX\n", fallbackAddr);
-    return fallbackAddr;
+    LogVerbose("[-] No unused tail memory found in qualifying ranges\n");
+    return 0;
 }
 
 //-----------------------------------------------------------------------------
@@ -982,23 +575,24 @@ uint64_t DMAReaper::BuildIdentityPageTables(uint64_t baseAddr) {
  * Steps:
  * 1. Read IOMMU capabilities (for invalidation method selection)
  * 2. Locate Root Table (via MMIO or RAM scanner)
- * 3. Read current RTE/CTE (for logging)
- * 4. Allocate memory for page tables + context table
+ * 3. Read current RTE/CTE (verify RTE exists)
+ * 4. Allocate memory for page tables only
  * 5. Validate SAGAW (48-bit support check)
  * 6. Build identity-mapped page tables
- * 7. Create Context Table Entry with Present=1, TT=1, AGAW=2
- * 8. Write new Root Table Entry
- * 9. Invalidate IOMMU caches (critical!)
- * 10. Verify RTE/CTE written correctly
+ * 7. Modify existing CTE in-place: TT=2(passthrough)->TT=0(second-level), set page table pointer
+ * 8. Invalidate IOMMU caches (critical!)
+ * 9. Verify CTE written correctly
  *
- * @return true if RTE verified successfully
+ * Note: We modify the existing CTE in the existing Context Table rather than
+ * creating a new Context Table + RTE. This preserves other devices' CTEs on the same bus.
+ *
+ * @return true if CTE verified successfully
  */
-bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
+bool DMAReaper::PreemptiveProtect(uint64_t rootTableBase, uint16_t deviceId) {
     LogUI("[*] 处理中...\n");
     LogVerbose("\n============================================================\n");
     LogVerbose("  Intel VT-d Preemptive Protection\n");
     LogVerbose("============================================================\n");
-    LogVerbose("  MMIO Base: 0x%016llX\n", mmioBase);
     LogVerbose("  Device ID: 0x%04X\n", deviceId);
     LogVerbose("============================================================\n\n");
 
@@ -1010,67 +604,29 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
     LogVerbose("[*] Target: Bus %02X, Dev %02X, Func %X (devfn=0x%02X)\n\n", bus, dev, func, devfn);
 
     try {
-
-    LogVerbose("[*] Step 1: Reading IOMMU capabilities...\n");
-    if (!m_capsRead) {
-        if (!ReadIommuCapabilities(mmioBase)) {
-            LogVerbose("[!] Failed to read IOMMU capabilities - will attempt raw invalidation later\n");
-        }
-    } else {
-        LogVerbose("[+] IOMMU capabilities already cached (TE=%s, QI=%s, RWBF=%s)\n",
-                   m_translationEnabled ? "on" : "off",
-                   m_qiEnabled ? "on" : "off",
-                   m_rwbfRequired ? "yes" : "no");
-    }
-
-    if (m_capsRead && !m_translationEnabled) {
-        LogVerbose("[!] VT-d translation is DISABLED (GSTS.TES=0)\n");
-        LogVerbose("[!] Page table modifications may have no effect.\n");
-    }
-
-    if (m_capsRead) {
-        LogVerbose("[*] Invalidation method: %s\n\n",
-                   m_qiEnabled ? "Queued Invalidation (QI)" : "Register-based (CCMD+IOTLB)");
-    }
-
-    LogVerbose("[*] Step 2: Locating Root Table Base...\n");
-    uint64_t rootTableBase = GetRootTableBase(mmioBase);
-    if (rootTableBase == 0) {
-        LogVerbose("[!] MMIO read failed, falling back to RAM scanner...\n");
-        rootTableBase = ScanForRootTable();
-        if (rootTableBase == 0) {
-            LogVerbose("[-] Root Table not found via MMIO or RAM scan\n");
+        LogVerbose("[*] Step 1: Reading Root Table Entry for bus %02X...\n", bus);
+        INTEL_ROOT_TABLE_ENTRY currentRte;
+        if (!ReadRootTableEntry(rootTableBase, bus, currentRte)) {
+            LogVerbose("[-] Failed to read Root Table Entry for bus %02X\n", bus);
             return false;
         }
-    }
-    LogVerbose("[+] Root Table Base: 0x%016llX\n\n", rootTableBase);
 
-    //-------------------------------------------------------------------------
-    // Step 2b: Check if already configured
-    //-------------------------------------------------------------------------
-    LogVerbose("[*] Step 2b: Checking current state...\n");
-    if (IsAlreadyConfigured(rootTableBase, deviceId, mmioBase)) {
-        LogUI("[+] 设备已配置!\n");
-        return true;
-    }
-    LogVerbose("\n");
+        bool rtePresent = currentRte.IsPresent();
+        uint64_t contextTableBase = currentRte.GetContextTablePtr();
 
-    LogVerbose("[*] Step 3: Reading Root Table Entry for bus %02X...\n", bus);
-    INTEL_ROOT_TABLE_ENTRY currentRte;
-    if (!ReadRootTableEntry(rootTableBase, bus, currentRte)) {
-        LogVerbose("[-] Failed to read Root Table Entry for bus %02X\n", bus);
-        return false;
-    }
+        LogVerbose("[+] Current RTE: lo=0x%016llX, hi=0x%016llX\n", currentRte.lo, currentRte.hi);
+        LogVerbose("    Present=%s, ContextTable=0x%016llX\n\n",
+              rtePresent ? "YES" : "NO", contextTableBase);
 
-    bool rtePresent = currentRte.IsPresent();
-    uint64_t contextTableBase = currentRte.GetContextTablePtr();
+        // Check that RTE exists and has a valid Context Table
+        if (!rtePresent || contextTableBase == 0) {
+            LogVerbose("[-] RTE not present or Context Table is NULL - cannot modify in-place\n");
+            LogVerbose("[-] This device may not be configured by the OS IOMMU driver\n");
+            return false;
+        }
 
-    LogVerbose("[+] Current RTE: lo=0x%016llX, hi=0x%016llX\n", currentRte.lo, currentRte.hi);
-    LogVerbose("    Present=%s, ContextTable=0x%016llX\n\n",
-          rtePresent ? "YES" : "NO", contextTableBase);
-
-    if (rtePresent && contextTableBase != 0) {
-        INTEL_CONTEXT_TABLE_ENTRY currentCte;
+        // Read current CTE (needed for logging the change from TT=2 to TT=0)
+        INTEL_CONTEXT_TABLE_ENTRY currentCte = {0};
         if (ReadContextTableEntry(contextTableBase, devfn, currentCte)) {
             LogVerbose("    Current CTE[%02X]: lo=0x%016llX, hi=0x%016llX\n",
                        devfn, currentCte.lo, currentCte.hi);
@@ -1080,445 +636,129 @@ bool DMAReaper::PreemptiveProtect(uint64_t mmioBase, uint16_t deviceId) {
                        currentCte.GetPageTablePtr(),
                        currentCte.GetAddressWidth(),
                        currentCte.GetDomainId());
-        }
-    }
-
-    LogVerbose("[*] Step 4: Finding memory for page tables and context table...\n");
-    uint64_t tableMemory = FindUnusedPhysicalMemory();
-    if (tableMemory == 0) {
-        LogVerbose("[-] Failed to find unused physical memory region\n");
-        return false;
-    }
-
-    uint64_t pageTableBase = tableMemory;
-    uint64_t newContextTableBase = tableMemory + 0x50000;
-    LogVerbose("[+] Page table region: 0x%016llX\n", pageTableBase);
-    LogVerbose("[+] Context table at:  0x%016llX\n\n", newContextTableBase);
-
-    LogVerbose("[*] Step 5: Validating SAGAW...\n");
-    if (m_capsRead) {
-        uint32_t sagaw = INTEL_VTD_CAP::SAGAW(m_capReg);
-        if (!(sagaw & 0x04)) {
-            LogVerbose("[!] WARNING: SAGAW=0x%X does not support 48-bit addressing!\n", sagaw);
-            LogVerbose("[!] Supported widths:");
-            if (sagaw & 0x02) LogVerbose(" 39-bit");
-            if (sagaw & 0x01) LogVerbose(" 30-bit");
-            if (sagaw & 0x08) LogVerbose(" 57-bit");
-            LogVerbose("\n");
         } else {
-            LogVerbose("[+] SAGAW=0x%X - 48-bit addressing supported\n\n", sagaw);
+            LogVerbose("[-] Failed to read current CTE - will proceed anyway\n\n");
         }
-    } else {
-        LogVerbose("[!] Capabilities not available, assuming 48-bit SAGAW\n\n");
-    }
 
-    LogVerbose("[*] Step 6: Building identity-mapped page tables...\n");
-    uint64_t pageTableRoot = BuildIdentityPageTables(pageTableBase);
-    if (pageTableRoot == 0) {
-        LogVerbose("[-] Failed to build identity-mapped page tables\n");
-        return false;
-    }
-    LogVerbose("[+] Page table root (PML4): 0x%016llX\n\n", pageTableRoot);
+        LogVerbose("[*] Step 2: Finding safe memory for page tables...\n");
 
-    LogUI("[*] 正在配置...\n");
-    LogVerbose("[*] Step 7: Creating Context Table Entry for devfn=0x%02X...\n", devfn);
+        // Calculate required size for page tables:
+        // - PML4: 4KB
+        // - PDPT: 4KB
+        // - PD tables: numGB * 4KB (one PD per GB)
+        // Total: ~136KB for 32GB, ~260KB for 64GB
+        int numGbToMap = (int)m_config.ramSizeGB;
+        if (numGbToMap <= 0) numGbToMap = 64;
+        if (numGbToMap > 512) numGbToMap = 512;
+        uint64_t requiredSize = (2 + numGbToMap) * 0x1000;  // PML4 + PDPT + PDs
 
-    uint8_t contextTable[0x1000] = {0};
-    INTEL_CONTEXT_TABLE_ENTRY* ctePtr = (INTEL_CONTEXT_TABLE_ENTRY*)contextTable + devfn;
+        uint64_t tableMemory = 0;
 
-    ctePtr->lo = 0x1 |                                    // Present
-                 (1ULL << 2) |                            // Translation Type = 1
-                 (pageTableRoot & VTD_ADDR_MASK);         // Page Table Pointer (SLPTPTR)
-    ctePtr->hi = 0x2 |                                    // AGAW = 2 (48-bit)
-                 (1ULL << 8);                             // Domain ID = 1
+        // Search for memory in reserved gaps between RAM ranges (MMIO/reserved regions)
+        // These regions are safe because OS never allocates from them
+        if (!m_config.memoryMap.empty()) {
+            LogVerbose("[*] Searching for memory in reserved gaps (>= 100MB)...\n");
+            tableMemory = FindMemoryInReservedGaps(requiredSize);
+            //tableMemory = FindMemoryInRangeTail(requiredSize);
+        }
 
-    LogVerbose("    CTE.lo = 0x%016llX (Present, TT=1, PTP=0x%016llX)\n",
-               ctePtr->lo, pageTableRoot);
-    LogVerbose("    CTE.hi = 0x%016llX (AGAW=2/48-bit, DomainID=1)\n", ctePtr->hi);
+        if (tableMemory == 0) {
+            LogVerbose("[-] Failed to find any suitable memory region\n");
+            return false;
+        }
 
-    if (!WriteBytes(newContextTableBase, 0x1000, contextTable)) {
-        LogVerbose("[-] Failed to write Context Table at 0x%016llX\n", newContextTableBase);
-        return false;
-    }
-    LogVerbose("[+] Context Table written at: 0x%016llX\n\n", newContextTableBase);
+        uint64_t pageTableBase = tableMemory;
+        LogVerbose("[+] Page table region: 0x%016llX (safe IOMMU territory)\n\n", pageTableBase);
 
-    LogVerbose("[*] Step 8: Writing new Root Table Entry...\n");
-    INTEL_ROOT_TABLE_ENTRY newRte;
-    newRte.lo = 0x1 | (newContextTableBase & VTD_ADDR_MASK);
-    newRte.hi = 0;
+        LogVerbose("[*] Step 6: Building identity-mapped page tables...\n");
+        uint64_t pageTableRoot = BuildIdentityPageTables(pageTableBase);
+        if (pageTableRoot == 0) {
+            LogVerbose("[-] Failed to build identity-mapped page tables\n");
+            return false;
+        }
+        LogVerbose("[+] Page table root (PML4): 0x%016llX\n\n", pageTableRoot);
 
-    LogVerbose("    RTE.lo = 0x%016llX (Present, CTP=0x%016llX)\n",
-               newRte.lo, newContextTableBase);
+        LogUI("[*] 正在配置...\n");
+        LogVerbose("[*] Step 7: Modifying existing Context Table Entry for devfn=0x%02X...\n", devfn);
+        LogVerbose("    Existing Context Table at: 0x%016llX\n", contextTableBase);
 
-    if (!WriteRootTableEntry(rootTableBase, bus, newRte)) {
-        LogVerbose("[-] Failed to write Root Table Entry for bus %02X\n", bus);
-        return false;
-    }
+        // Build new CTE: change TT from 2 (passthrough) to 0 (second-stage translation)
+        // and set the page table pointer to our identity-mapped tables
+        //
+        // Intel VT-d Legacy Context-Entry Translation Type (T) at bits 3:2:
+        //   0 (00b): Second-level translation (uses SLPTPTR) <- We use this
+        //   1 (01b): Device-TLB support (reserved if ECAP.DT=0)
+        //   2 (10b): Pass-through (reserved if ECAP.PT=0) <- Current state
+        //   3 (11b): Reserved
+        INTEL_CONTEXT_TABLE_ENTRY newCte;
+        newCte.lo = 0x1 |                                    // Present, TT=0 (second-stage) is implicit
+                    (pageTableRoot & VTD_ADDR_MASK);         // SLPTPTR (Second-Level Page Table Pointer)
+        newCte.hi = 0x2;                                     // AGAW = 2 (48-bit), DID = 0 (match original)
 
-    LogVerbose("    Reinforcing RTE write (10 iterations)...\n");
-    for (int i = 0; i < 10; i++) {
-        WriteRootTableEntry(rootTableBase, bus, newRte);
-        Sleep(5);
-    }
-    LogVerbose("[+] Root Table Entry written and reinforced\n\n");
+        LogVerbose("    Old CTE: lo=0x%016llX, hi=0x%016llX (TT=%d, passthrough)\n",
+                   currentCte.lo, currentCte.hi, currentCte.GetTranslationType());
+        LogVerbose("    New CTE: lo=0x%016llX, hi=0x%016llX (TT=0, second-stage)\n",
+                   newCte.lo, newCte.hi);
+        LogVerbose("    Page Table Pointer: 0x%016llX\n", pageTableRoot);
 
-    LogUI("[*] 最后一步操作...\n");
-    LogVerbose("[*] Step 9: Invalidating VT-d caches (context-cache + IOTLB)...\n");
-    LogVerbose("    This forces the IOMMU to re-read the Root/Context table entries\n");
-    LogVerbose("    and re-translate using our new identity-mapped page tables.\n");
+        // Write only this specific CTE, preserving other devices' entries
+        if (!WriteContextTableEntry(contextTableBase, devfn, newCte)) {
+            LogVerbose("[-] Failed to write Context Table Entry at 0x%016llX + 0x%X\n",
+                       contextTableBase, devfn * 16);
+            return false;
+        }
 
-    bool invalidateOk = InvalidateVtdCaches(mmioBase);
-    if (!invalidateOk) {
-        LogVerbose("[!] Cache invalidation may have failed - IOMMU might not see new entries\n");
-    } else {
-        LogVerbose("[+] VT-d caches invalidated successfully\n\n");
-    }
+        LogVerbose("[+] Context Table Entry modified in-place\n");
+        LogVerbose("[+] RTE unchanged (still points to: 0x%016llX)\n\n", contextTableBase);
 
-    Sleep(50);
+        LogVerbose("[*] Step 9: Verifying Context Table Entry...\n");
+        bool verified = false;
+        INTEL_CONTEXT_TABLE_ENTRY verifyCte;
+        if (ReadContextTableEntry(contextTableBase, devfn, verifyCte)) {
+            LogVerbose("    Read-back CTE: lo=0x%016llX, hi=0x%016llX\n",
+                       verifyCte.lo, verifyCte.hi);
+            LogVerbose("    Present=%d, TT=%d, PTP=0x%016llX, AGAW=%d\n",
+                       verifyCte.IsPresent(),
+                       verifyCte.GetTranslationType(),
+                       verifyCte.GetPageTablePtr(),
+                       verifyCte.GetAddressWidth());
 
-    LogVerbose("[*] Step 10: Verifying Root Table Entry...\n");
-    INTEL_ROOT_TABLE_ENTRY verifyRte;
-    bool verified = false;
-    if (ReadRootTableEntry(rootTableBase, bus, verifyRte)) {
-        LogVerbose("    Read-back RTE: lo=0x%016llX, hi=0x%016llX\n", verifyRte.lo, verifyRte.hi);
-        if (verifyRte.IsPresent() && verifyRte.GetContextTablePtr() == newContextTableBase) {
-            LogVerbose("[+] Root Table Entry verification PASSED\n");
-            verified = true;
-
-            INTEL_CONTEXT_TABLE_ENTRY verifyCte;
-            if (ReadContextTableEntry(newContextTableBase, devfn, verifyCte)) {
-                LogVerbose("    Read-back CTE: lo=0x%016llX, hi=0x%016llX\n",
-                           verifyCte.lo, verifyCte.hi);
-                if (verifyCte.IsPresent() && verifyCte.GetPageTablePtr() == pageTableRoot) {
-                    LogVerbose("[+] Context Table Entry verification PASSED\n");
-                } else {
-                    LogVerbose("[!] WARNING: Context Table Entry mismatch\n");
-                    LogVerbose("    Expected: Present=1, PTP=0x%016llX\n", pageTableRoot);
-                    LogVerbose("    Got:      Present=%d, PTP=0x%016llX\n",
-                               verifyCte.IsPresent(), verifyCte.GetPageTablePtr());
-                }
+            if (verifyCte.IsPresent() &&
+                verifyCte.GetTranslationType() == 0x0 &&
+                verifyCte.GetPageTablePtr() == pageTableRoot) {
+                LogVerbose("[+] Context Table Entry verification PASSED\n");
+                LogVerbose("    TT changed from 2 (passthrough) to 0 (second-level)\n");
+                LogVerbose("    Page tables at 0x%016llX\n", pageTableRoot);
+                verified = true;
+            } else {
+                LogVerbose("[!] WARNING: Context Table Entry mismatch\n");
+                LogVerbose("    Expected: Present=1, TT=0, PTP=0x%016llX\n", pageTableRoot);
+                LogVerbose("    Got:      Present=%d, TT=%d, PTP=0x%016llX\n",
+                           verifyCte.IsPresent(),
+                           verifyCte.GetTranslationType(),
+                           verifyCte.GetPageTablePtr());
             }
         } else {
-            LogVerbose("[!] WARNING: Root Table Entry values unexpected\n");
-            LogVerbose("    Expected: Present=1, CTP=0x%016llX\n", newContextTableBase);
-            LogVerbose("    Got:      Present=%d, CTP=0x%016llX\n",
-                       verifyRte.IsPresent(), verifyRte.GetContextTablePtr());
+            LogVerbose("[-] Failed to read back Context Table Entry for verification\n");
         }
-    } else {
-        LogVerbose("[-] Failed to read back Root Table Entry for verification\n");
-    }
 
-    LogVerbose("\n============================================================\n");
-    LogVerbose("  Intel VT-d Preemptive Protection Complete\n");
-    LogVerbose("============================================================\n");
-    LogVerbose("  RTE Verified:      %s\n", verified ? "YES" : "NO");
-    LogVerbose("  Cache Invalidated: %s\n", invalidateOk ? "YES" : "UNCERTAIN");
-    LogVerbose("  Translation:       %s\n", m_translationEnabled ? "ACTIVE" : "INACTIVE");
-    LogVerbose("============================================================\n\n");
+        LogVerbose("\n============================================================\n");
+        LogVerbose("  Intel VT-d Preemptive Protection Complete\n");
+        LogVerbose("============================================================\n");
+        LogVerbose("  CTE Verified:      %s\n", verified ? "YES" : "NO");
+        LogVerbose("============================================================\n\n");
 
-    if (verified) {
-        LogUI("[+] 操作成功\n");
-    } else {
-        LogUI("[-] 操作结束\n");
-    }
+        if (verified) {
+            LogUI("[+] 操作成功\n");
+        } else {
+           LogUI("[-] 操作结束\n");
+        }
 
-    return verified;
+        return verified;
 
     } catch (const std::exception& e) {
         LogVerbose("\n[!] FATAL: Unhandled exception in PreemptiveProtect: %s\n", e.what());
         LogVerbose("[!] This likely means IOMMU MMIO registers are not accessible via DMA.\n");
-        return false;
-    }
-}
-
-//-----------------------------------------------------------------------------
-// Verification Helpers
-//-----------------------------------------------------------------------------
-
-bool DMAReaper::VerifyPageTables(uint64_t pageTableRoot, int numGbToMap) {
-    LogVerbose("[*] Verifying page tables...\n");
-
-    // Read PML4
-    uint8_t pml4[0x1000];
-    if (!ReadBytes(pageTableRoot, 0x1000, pml4)) {
-        LogVerbose("    [-] Cannot read PML4 at 0x%016llX\n", pageTableRoot);
-        return false;
-    }
-
-    uint64_t* pml4Entries = (uint64_t*)pml4;
-    if (!(pml4Entries[0] & 0x1)) {
-        LogVerbose("    [-] PML4[0] not present\n");
-        return false;
-    }
-
-    uint64_t pdptAddr = pml4Entries[0] & VTD_ADDR_MASK;
-
-    // Read PDPT
-    uint8_t pdpt[0x1000];
-    if (!ReadBytes(pdptAddr, 0x1000, pdpt)) {
-        LogVerbose("    [-] Cannot read PDPT at 0x%016llX\n", pdptAddr);
-        return false;
-    }
-
-    uint64_t* pdptEntries = (uint64_t*)pdpt;
-
-    // Verify expected number of PDPT entries are present and writable
-    int validEntries = 0;
-    for (int i = 0; i < numGbToMap && i < 512; i++) {
-        uint64_t entry = pdptEntries[i];
-        if ((entry & 0x3) == 0x3) {  // Present + Writable
-            validEntries++;
-        }
-    }
-
-    if (validEntries != numGbToMap) {
-        LogVerbose("    [-] PDPT has %d valid entries, expected %d\n", validEntries, numGbToMap);
-        return false;
-    }
-
-    LogVerbose("    [+] Page tables valid (PML4 + PDPT with %d GB)\n", numGbToMap);
-    return true;
-}
-
-bool DMAReaper::IsAlreadyConfigured(uint64_t rootTableBase, uint16_t deviceId, uint64_t mmioBase) {
-    LogVerbose("[*] Checking if already configured...\n");
-
-    uint8_t bus = (deviceId >> 8) & 0xFF;
-    uint8_t dev = (deviceId >> 3) & 0x1F;
-    uint8_t func = deviceId & 0x07;
-    uint8_t devfn = (dev << 3) | func;
-
-    // Read current RTE
-    INTEL_ROOT_TABLE_ENTRY rte;
-    if (!ReadRootTableEntry(rootTableBase, bus, rte)) {
-        LogVerbose("    Cannot read RTE\n");
-        return false;
-    }
-
-    // Check if RTE is present
-    if (!rte.IsPresent()) {
-        LogVerbose("    RTE not present\n");
-        return false;
-    }
-
-    uint64_t contextTableBase = rte.GetContextTablePtr();
-    LogVerbose("    RTE Present, CTP=0x%016llX\n", contextTableBase);
-
-    // Read current CTE
-    INTEL_CONTEXT_TABLE_ENTRY cte;
-    if (!ReadContextTableEntry(contextTableBase, devfn, cte)) {
-        LogVerbose("    Cannot read CTE\n");
-        return false;
-    }
-
-    // Check CTE fields
-    bool present = cte.IsPresent();
-    int translationType = cte.GetTranslationType();
-    int agaw = cte.GetAddressWidth();
-    uint64_t pageTablePtr = cte.GetPageTablePtr();
-
-    LogVerbose("    Current CTE: Present=%d, TT=%d, AGAW=%d\n", present, translationType, agaw);
-    LogVerbose("    Page Table: 0x%016llX\n", pageTablePtr);
-
-    // Expected configuration: Present=1, TT=1, AGAW=2 (48-bit)
-    if (!present || translationType != 1 || agaw != 2) {
-        LogVerbose("    Not configured yet\n");
-        return false;
-    }
-
-    // Page table pointer must be non-zero
-    if (pageTablePtr == 0) {
-        LogVerbose("    Page table pointer is NULL\n");
-        return false;
-    }
-
-    // Verify page tables at that location are valid
-    int numGbToMap = (int)m_config.ramSizeGB;
-    if (numGbToMap <= 0) numGbToMap = 64;
-    if (numGbToMap > 512) numGbToMap = 512;
-
-    if (!VerifyPageTables(pageTablePtr, numGbToMap)) {
-        LogVerbose("    Page tables invalid\n");
-        return false;
-    }
-
-    LogVerbose("[+] Already configured correctly\n");
-    return true;
-}
-
-//-----------------------------------------------------------------------------
-// Diagnostic Scan
-//-----------------------------------------------------------------------------
-
-bool DMAReaper::AnalyzePageTableRanges(uint64_t pageTableRoot, int level) {
-    if (pageTableRoot == 0) {
-        LogVerbose("  No page table - pass-through mode\n");
-        return true;
-    }
-
-    uint8_t pml4Data[0x1000];
-    if (!ReadBytes(pageTableRoot, 0x1000, pml4Data)) {
-        LogVerbose("  [-] Failed to read PML4\n");
-        return false;
-    }
-
-    uint64_t* pml4Entries = (uint64_t*)pml4Data;
-    if (!(pml4Entries[0] & 0x1)) {
-        LogVerbose("  BLOCKED: All memory (PML4[0] not present)\n");
-        return true;
-    }
-
-    uint64_t pdptAddr = pml4Entries[0] & VTD_ADDR_MASK;
-    uint8_t pdptData[0x1000];
-    if (!ReadBytes(pdptAddr, 0x1000, pdptData)) {
-        LogVerbose("  [-] Failed to read PDPT\n");
-        return false;
-    }
-
-    uint64_t ramGigabytes = m_config.ramSizeGB;
-    if (ramGigabytes == 0 || ramGigabytes > 512) ramGigabytes = 64;
-
-    uint64_t allowedGB = 0, blockedGB = 0;
-    uint64_t* pdptEntries = (uint64_t*)pdptData;
-    for (uint64_t gb = 0; gb < ramGigabytes; gb++) {
-        if (pdptEntries[gb] & 0x1) {
-            allowedGB++;
-        } else {
-            blockedGB++;
-        }
-    }
-
-    LogVerbose("  ALLOWED: %llu GB, BLOCKED: %llu GB\n", allowedGB, blockedGB);
-    return true;
-}
-
-bool DMAReaper::ScanRootTable(uint64_t rootTableBase) {
-    LogVerbose("Scanning for PROTECTED devices (Intel VT-d, Bus 0-10)...\n\n");
-
-    int protectedDevices = 0;
-    std::set<uint64_t> seenPageTableRoots;
-
-    struct ProtectedDevice {
-        uint8_t bus, dev, func;
-        int translationType;
-        uint64_t pageTableRoot;
-    };
-    std::vector<ProtectedDevice> protectedList;
-
-    for (uint8_t bus = 0; bus <= 10; bus++) {
-        INTEL_ROOT_TABLE_ENTRY rte;
-        if (!ReadRootTableEntry(rootTableBase, bus, rte)) {
-            continue;
-        }
-
-        if (!rte.IsPresent()) continue;
-
-        uint64_t ctxBase = rte.GetContextTablePtr();
-        if (ctxBase == 0) continue;
-
-        for (uint16_t devfn = 0; devfn < 256; devfn++) {
-            INTEL_CONTEXT_TABLE_ENTRY cte;
-            if (!ReadContextTableEntry(ctxBase, (uint8_t)devfn, cte)) {
-                continue;
-            }
-
-            if (!cte.IsPresent()) continue;
-
-            int translationType = cte.GetTranslationType();
-            uint64_t pageTableRoot = cte.GetPageTablePtr();
-
-            if (translationType == 1 && pageTableRoot != 0) {
-                ProtectedDevice pd;
-                pd.bus = bus;
-                pd.dev = (devfn >> 3) & 0x1F;
-                pd.func = devfn & 0x07;
-                pd.translationType = translationType;
-                pd.pageTableRoot = pageTableRoot;
-
-                protectedList.push_back(pd);
-                protectedDevices++;
-            }
-        }
-    }
-
-    if (protectedDevices == 0) {
-        LogVerbose("[+] No protected devices found - all devices have passthrough access!\n");
-        return true;
-    }
-
-    LogVerbose("============================================================\n");
-    LogVerbose("  Found %d PROTECTED devices:\n", protectedDevices);
-    LogVerbose("============================================================\n\n");
-
-    for (const auto& pd : protectedList) {
-        LogVerbose("%02X:%02X.%X     Type=%d     0x%016llX\n",
-              pd.bus, pd.dev, pd.func, pd.translationType, pd.pageTableRoot);
-    }
-
-    for (const auto& pd : protectedList) {
-        if (seenPageTableRoots.find(pd.pageTableRoot) != seenPageTableRoots.end()) {
-            continue;
-        }
-        seenPageTableRoots.insert(pd.pageTableRoot);
-
-        LogVerbose("\n  Page Table 0x%016llX\n", pd.pageTableRoot);
-        AnalyzePageTableRanges(pd.pageTableRoot, 4);
-    }
-
-    return true;
-}
-
-bool DMAReaper::DiagnosticScan(uint64_t mmioBase, uint16_t targetDeviceId) {
-    LogVerbose("============================================================\n");
-    LogVerbose("  Intel DIAGNOSTIC MODE - Read Only Scan\n");
-    LogVerbose("============================================================\n\n");
-
-    try {
-        uint64_t rootTableBase = GetRootTableBase(mmioBase);
-        if (rootTableBase == 0) {
-            LogVerbose("[!] MMIO read failed, falling back to RAM scanner...\n");
-            rootTableBase = ScanForRootTable();
-            if (rootTableBase == 0) {
-                LogVerbose("[-] Root Table not found via MMIO or RAM scan\n");
-                return false;
-            }
-        }
-        LogVerbose("    Root Table Base: 0x%016llX\n", rootTableBase);
-
-        uint8_t bus = (targetDeviceId >> 8) & 0xFF;
-        uint8_t dev = (targetDeviceId >> 3) & 0x1F;
-        uint8_t func = targetDeviceId & 0x07;
-        uint8_t devfn = (dev << 3) | func;
-
-        LogVerbose("    Target: Bus %02X, Dev %02X, Func %X\n", bus, dev, func);
-
-        INTEL_ROOT_TABLE_ENTRY rte;
-        if (ReadRootTableEntry(rootTableBase, bus, rte)) {
-            LogVerbose("    RTE Present: %s, ContextTable: 0x%016llX\n",
-                      rte.IsPresent() ? "YES" : "NO", rte.GetContextTablePtr());
-
-            if (rte.IsPresent()) {
-                uint64_t ctxBase = rte.GetContextTablePtr();
-                INTEL_CONTEXT_TABLE_ENTRY cte;
-                if (ReadContextTableEntry(ctxBase, devfn, cte)) {
-                    LogVerbose("    CTE Present: %s, Type: %d, PageTable: 0x%016llX\n",
-                              cte.IsPresent() ? "YES" : "NO",
-                              cte.GetTranslationType(),
-                              cte.GetPageTablePtr());
-
-                    if (cte.IsPresent() && cte.GetTranslationType() == 1) {
-                        AnalyzePageTableRanges(cte.GetPageTablePtr(), 4);
-                    }
-                }
-            }
-        }
-
-        LogVerbose("\n");
-        ScanRootTable(rootTableBase);
-
-        return true;
-    } catch (const std::exception& e) {
-        LogVerbose("[-] Error during diagnostic scan: %s\n", e.what());
         return false;
     }
 }
