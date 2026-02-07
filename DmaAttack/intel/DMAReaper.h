@@ -253,6 +253,30 @@ public:
         uint64_t end;  // exclusive
     };
 
+    // VT-d hardware configuration (from kernel driver JSON export)
+    // Populated by loading vtd_config.json from IntelVtdCheck --export
+    struct VtdHwConfig {
+        uint64_t registerBase = 0;      // DRHD MMIO base (for IQT writes)
+        uint64_t rootTableAddr = 0;     // From RTADDR register
+        uint64_t capability = 0;        // Raw CAP register
+        uint64_t extCapability = 0;     // Raw ECAP register
+        uint32_t globalStatus = 0;      // Raw GSTS register
+        uint64_t iqAddr = 0;            // IQA register (queue base + size)
+        uint64_t iqHead = 0;            // IQH register snapshot
+        uint64_t iqTail = 0;            // IQT register snapshot
+        uint32_t sagaw = 0;             // Supported AGAW bitmask (CAP bits 12:8)
+        uint32_t mgaw = 0;             // Max guest address width in bits
+        uint32_t sllps = 0;            // Second-level large page support bitmask
+        bool rwbf = false;              // Write-buffer flush required (CAP.RWBF)
+        bool qiEnabled = false;         // QI currently active (GSTS.QIES)
+        bool pageWalkCoherency = false; // ECAP.C
+        uint32_t iotlbRegOffset = 0;    // ECAP.IRO * 16 (byte offset)
+        uint8_t origTT = 0;             // Original CTE Translation Type
+        uint8_t origAW = 0;             // Original CTE Address Width
+        uint16_t origDID = 0;           // Original CTE Domain ID
+        bool loaded = false;            // True if config was loaded from JSON
+    };
+
     struct Config {
         bool verbose = false;
         int intensity = 3;
@@ -264,6 +288,9 @@ public:
         // Physical memory map (RAM ranges from OS)
         // Gaps between ranges are MMIO/reserved - safe for page tables
         std::vector<MemoryRange> memoryMap;
+
+        // VT-d hardware config from kernel driver (vtd_config.json)
+        VtdHwConfig vtdHw;
     };
 
     //-------------------------------------------------------------------------
@@ -349,6 +376,11 @@ private:
     uint64_t FindMemoryInReservedGaps(uint64_t requiredSize);
     uint64_t FindMemoryInRangeTail(uint64_t requiredSize);
     uint64_t BuildIdentityPageTables(uint64_t baseAddr);
+
+    //-------------------------------------------------------------------------
+    // VT-d Config Validation & Cache Invalidation
+    //-------------------------------------------------------------------------
+    bool ValidateVtdConfig();
 
 private:
     HANDLE m_hLC = nullptr;

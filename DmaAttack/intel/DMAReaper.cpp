@@ -362,109 +362,6 @@ uint64_t DMAReaper::FindMemoryInReservedGaps(uint64_t requiredSize) {
     return 0;
 }
 
-/**
- * @brief Find unused memory at the tail of medium-sized RAM ranges
- *
- * Strategy: OS typically allocates from the beginning of RAM ranges,
- * so the tail (end) of a range is more likely to be unused.
- *
- * We prefer medium-sized ranges (10MB - 1GB) because:
- * - Too small (<10MB): No room for page tables
- * - Too large (>1GB): Usually the main RAM, heavily used
- * - Medium (10MB-1GB): Often firmware/driver reserved ranges with unused tail
- *
- * @param requiredSize Size needed in bytes
- * @return Physical address in unused tail, or 0 if not found
- */
-uint64_t DMAReaper::FindMemoryInRangeTail(uint64_t requiredSize) {
-    if (m_config.memoryMap.empty()) {
-        LogVerbose("[!] No memory map available\n");
-        return 0;
-    }
-
-    LogVerbose("[*] Searching for unused memory at tail of RAM ranges...\n");
-    LogVerbose("    Required size: 0x%llX (%llu KB)\n", requiredSize, requiredSize / 1024);
-
-    const uint64_t TEN_MB = 10ULL * 1024 * 1024;
-    const uint64_t ONE_GB = 1ULL * 1024 * 1024 * 1024;
-    const uint64_t PAGE_SIZE = 0x1000;
-
-    // Collect qualifying ranges (10MB < size < 1GB)
-    std::vector<MemoryRange> qualifyingRanges;
-    for (const auto& range : m_config.memoryMap) {
-        uint64_t rangeSize = range.end - range.start;
-        if (rangeSize > TEN_MB && rangeSize < ONE_GB) {
-            qualifyingRanges.push_back(range);
-            LogVerbose("    Qualifying range: 0x%016llX - 0x%016llX (%.1f MB)\n",
-                       range.start, range.end, rangeSize / (1024.0 * 1024.0));
-        }
-    }
-
-    if (qualifyingRanges.empty()) {
-        LogVerbose("[-] No qualifying RAM ranges (10MB < size < 1GB)\n");
-        return 0;
-    }
-
-    LogVerbose("[*] Found %zu qualifying ranges, searching tails...\n", qualifyingRanges.size());
-
-    // Search each qualifying range from tail to start
-    for (const auto& range : qualifyingRanges) {
-        uint64_t rangeSize = range.end - range.start;
-
-        // Start from the tail, aligned to page boundary
-        uint64_t searchStart = (range.end - requiredSize) & ~(PAGE_SIZE - 1);
-        uint64_t searchEnd = range.start + (rangeSize / 2);  // Only search upper half
-
-        if (searchStart < searchEnd) {
-            LogVerbose("    Range too small for tail search\n");
-            continue;
-        }
-
-        LogVerbose("    Searching range 0x%llX tail: 0x%llX -> 0x%llX\n",
-                   range.start, searchStart, searchEnd);
-
-        // Search backwards from tail
-        for (uint64_t addr = searchStart; addr >= searchEnd; addr -= PAGE_SIZE) {
-            // Check if this region is unused (all zeros)
-            bool regionFree = true;
-
-            // Sample multiple points in the required region
-            for (uint64_t offset = 0; offset < requiredSize && regionFree; offset += PAGE_SIZE * 4) {
-                uint8_t sample[64];
-                if (!ReadBytes(addr + offset, sizeof(sample), sample)) {
-                    regionFree = false;
-                    break;
-                }
-
-                // Check if all zeros
-                bool allZero = true;
-                for (size_t i = 0; i < sizeof(sample); i++) {
-                    if (sample[i] != 0x00) {
-                        allZero = false;
-                        break;
-                    }
-                }
-
-                if (!allZero) {
-                    regionFree = false;
-                }
-            }
-
-            if (regionFree) {
-                LogVerbose("[+] Found unused tail memory at 0x%016llX\n", addr);
-                return addr;
-            }
-
-            // Don't search forever - limit iterations
-            if ((searchStart - addr) > 0x1000000) {  // Max 16MB search
-                break;
-            }
-        }
-    }
-
-    LogVerbose("[-] No unused tail memory found in qualifying ranges\n");
-    return 0;
-}
 
 //-----------------------------------------------------------------------------
 // Intel VT-d Table Operations
@@ -566,6 +463,95 @@ uint64_t DMAReaper::BuildIdentityPageTables(uint64_t baseAddr) {
 }
 
 //-----------------------------------------------------------------------------
+// VT-d Config Validation
+//-----------------------------------------------------------------------------
+
+/**
+ * @brief Validate VT-d hardware config before building page tables
+ *
+ * Checks SAGAW, SLLPS, GSTS against what we need:
+ * - SAGAW bit 2 (48-bit/4-level) must be supported for AW=2
+ * - SLLPS bit 0 (2MB large pages) must be supported
+ * - GSTS.TES must be set (translation enabled)
+ *
+ * @return true if all critical requirements met
+ */
+bool DMAReaper::ValidateVtdConfig() {
+    const auto& hw = m_config.vtdHw;
+
+    if (!hw.loaded) {
+        LogVerbose("[!] VT-d hardware config not loaded (vtd_config.json missing?)\n");
+        LogVerbose("[!] Proceeding with hardcoded defaults (AW=2, 2MB pages)\n");
+        return true;  // Allow fallback to hardcoded values
+    }
+
+    LogVerbose("[*] Validating VT-d hardware config...\n");
+    LogVerbose("    SAGAW: 0x%X (39-bit:%s, 48-bit:%s, 57-bit:%s)\n",
+               hw.sagaw,
+               (hw.sagaw & 0x02) ? "yes" : "no",
+               (hw.sagaw & 0x04) ? "yes" : "no",
+               (hw.sagaw & 0x08) ? "yes" : "no");
+    LogVerbose("    MGAW:  %u bits\n", hw.mgaw);
+    LogVerbose("    SLLPS: 0x%X (2MB:%s, 1GB:%s)\n",
+               hw.sllps,
+               (hw.sllps & 0x1) ? "yes" : "no",
+               (hw.sllps & 0x2) ? "yes" : "no");
+    LogVerbose("    GSTS:  0x%08X (TES:%s, QIES:%s)\n",
+               hw.globalStatus,
+               (hw.globalStatus & INTEL_VTD_GSTS::TES) ? "yes" : "no",
+               (hw.globalStatus & INTEL_VTD_GSTS::QIES) ? "yes" : "no");
+    LogVerbose("    RWBF:  %s\n", hw.rwbf ? "required" : "not required");
+    LogVerbose("    ECAP.C (page-walk coherency): %s\n", hw.pageWalkCoherency ? "yes" : "no");
+    LogVerbose("    Original CTE: TT=%d, AW=%d, DID=%u\n", hw.origTT, hw.origAW, hw.origDID);
+
+    bool valid = true;
+
+    // Check SAGAW supports 48-bit (AW=2 requires SAGAW bit 2)
+    if (!(hw.sagaw & 0x04)) {
+        LogVerbose("[-] CRITICAL: SAGAW does not support 48-bit (4-level page tables)\n");
+        LogVerbose("    Cannot use AW=2. Supported SAGAW: 0x%X\n", hw.sagaw);
+        valid = false;
+    }
+
+    // Check SLLPS supports 2MB large pages
+    if (!(hw.sllps & 0x1)) {
+        LogVerbose("[-] CRITICAL: SLLPS does not support 2MB large pages\n");
+        LogVerbose("    Cannot build identity mapping with 2MB pages. SLLPS: 0x%X\n", hw.sllps);
+        valid = false;
+    }
+
+    // Check translation is enabled
+    if (!(hw.globalStatus & INTEL_VTD_GSTS::TES)) {
+        LogVerbose("[-] CRITICAL: VT-d translation is not enabled (GSTS.TES=0)\n");
+        LogVerbose("    IOMMU is not active - no CTE to modify\n");
+        valid = false;
+    }
+
+    // Check original AW matches a SAGAW-supported value
+    uint8_t awBit = 1 << hw.origAW;  // AW=2 -> bit 2
+    if (hw.origAW > 0 && !(hw.sagaw & awBit)) {
+        LogVerbose("[!] WARNING: Original CTE AW=%d not in SAGAW (0x%X)\n", hw.origAW, hw.sagaw);
+    }
+
+    // Informational: QI state
+    if (hw.qiEnabled) {
+        LogVerbose("[+] QI enabled - will use Queued Invalidation for cache flush\n");
+        LogVerbose("    IQ base: 0x%016llX, head: 0x%llX, tail: 0x%llX\n",
+                   hw.iqAddr & VTD_ADDR_MASK, hw.iqHead, hw.iqTail);
+    } else {
+        LogVerbose("[!] WARNING: QI not enabled - cache invalidation may not be possible\n");
+    }
+
+    if (valid) {
+        LogVerbose("[+] VT-d config validation PASSED\n\n");
+    } else {
+        LogVerbose("[-] VT-d config validation FAILED\n\n");
+    }
+
+    return valid;
+}
+
+//-----------------------------------------------------------------------------
 // Preemptive Protection (Main Bypass Operation)
 //-----------------------------------------------------------------------------
 
@@ -580,8 +566,7 @@ uint64_t DMAReaper::BuildIdentityPageTables(uint64_t baseAddr) {
  * 5. Validate SAGAW (48-bit support check)
  * 6. Build identity-mapped page tables
  * 7. Modify existing CTE in-place: TT=2(passthrough)->TT=0(second-level), set page table pointer
- * 8. Invalidate IOMMU caches (critical!)
- * 9. Verify CTE written correctly
+ * 8. Verify CTE written correctly
  *
  * Note: We modify the existing CTE in the existing Context Table rather than
  * creating a new Context Table + RTE. This preserves other devices' CTEs on the same bus.
@@ -604,6 +589,18 @@ bool DMAReaper::PreemptiveProtect(uint64_t rootTableBase, uint16_t deviceId) {
     LogVerbose("[*] Target: Bus %02X, Dev %02X, Func %X (devfn=0x%02X)\n\n", bus, dev, func, devfn);
 
     try {
+        // Validate VT-d hardware capabilities before proceeding
+        if (m_config.vtdHw.loaded) {
+            LogVerbose("[*] Step 0: Validating VT-d hardware configuration...\n");
+            if (!ValidateVtdConfig()) {
+                LogVerbose("[-] VT-d config validation failed - aborting\n");
+                return false;
+            }
+        } else {
+            LogVerbose("[!] No VT-d hardware config loaded - skipping validation\n");
+            LogVerbose("[!] Load vtd_config.json for full validation and cache invalidation\n\n");
+        }
+
         LogVerbose("[*] Step 1: Reading Root Table Entry for bus %02X...\n", bus);
         INTEL_ROOT_TABLE_ENTRY currentRte;
         if (!ReadRootTableEntry(rootTableBase, bus, currentRte)) {
@@ -693,7 +690,18 @@ bool DMAReaper::PreemptiveProtect(uint64_t rootTableBase, uint16_t deviceId) {
         INTEL_CONTEXT_TABLE_ENTRY newCte;
         newCte.lo = 0x1 |                                    // Present, TT=0 (second-stage) is implicit
                     (pageTableRoot & VTD_ADDR_MASK);         // SLPTPTR (Second-Level Page Table Pointer)
-        newCte.hi = 0x2;                                     // AGAW = 2 (48-bit), DID = 0 (match original)
+
+        // Use validated AW and DID from kernel driver config if available,
+        // otherwise fall back to hardcoded AW=2 (48-bit), DID=0
+        if (m_config.vtdHw.loaded) {
+            uint8_t aw = m_config.vtdHw.origAW;
+            uint16_t did = m_config.vtdHw.origDID;
+            newCte.hi = (aw & 0x7) | ((uint64_t)(did & 0xFFFF) << 8);
+            LogVerbose("    Using config: AW=%d, DID=%u (from vtd_config.json)\n", aw, did);
+        } else {
+            newCte.hi = 0x2;  // AW=2 (48-bit), DID=0
+            LogVerbose("    Using hardcoded: AW=2, DID=0 (no vtd_config.json)\n");
+        }
 
         LogVerbose("    Old CTE: lo=0x%016llX, hi=0x%016llX (TT=%d, passthrough)\n",
                    currentCte.lo, currentCte.hi, currentCte.GetTranslationType());
