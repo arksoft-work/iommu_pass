@@ -66,6 +66,7 @@
 // Project headers
 #include "resource.h"       // Resource IDs (IDI_APP_ICON)
 #include "FileEncryption.h" // AES-256-GCM encryption
+#include "VtdInfoProvider.h" // Intel VT-d config collection
 
 // Intrinsics
 #include <intrin.h>         // __cpuid intrinsic
@@ -772,7 +773,8 @@ std::wstring GetExeDirectory() {
  * @param backupPci Optional backup PCI device (nullptr if not selected)
  * @return JSON string
  */
-std::wstring BuildJson(const SystemInfo& sysInfo, const PciDeviceInfo* backupPci = nullptr) {
+std::wstring BuildJson(const SystemInfo& sysInfo, const PciDeviceInfo* backupPci = nullptr,
+                       const std::string& vtdConfigJson = "") {
     // Generate UTC timestamp in ISO 8601 format
     SYSTEMTIME st{};
     GetSystemTime(&st);
@@ -823,8 +825,16 @@ std::wstring BuildJson(const SystemInfo& sysInfo, const PciDeviceInfo* backupPci
         if (i > 0) memMap << L",";
         memMap << sysInfo.memoryRanges[i].start << L"-" << sysInfo.memoryRanges[i].end;
     }
-    json << L"  \"memoryMap\": " << JsonStringOrNull(memMap.str()) << L"\n";
+    json << L"  \"memoryMap\": " << JsonStringOrNull(memMap.str());
 
+    // Append VT-d config if available (Intel only)
+    if (!vtdConfigJson.empty()) {
+        json << L",\n";
+        std::wstring wVtd(vtdConfigJson.begin(), vtdConfigJson.end());
+        json << L"  \"vtdConfig\": " << wVtd;
+    }
+
+    json << L"\n";
     json << L"}\n";
     return json.str();
 }
@@ -1788,7 +1798,23 @@ static void HandleSendDataButton(HWND hwnd, UiState* state) {
     // Step 3: Build JSON payload
     //-------------------------------------------------------------------------
     AppendToLog(state->output, L"正在生成配置数据...\r\n");
-    std::wstring jsonWide = BuildJson(g_systemInfo, backupPci);
+
+    // Collect VT-d config (required for Intel)
+    std::string vtdJson;
+    if (g_systemInfo.cpuVendor == CpuVendor::Intel) {
+        AppendToLog(state->output, L"正在收集硬件配置...\r\n");
+        VtdInfoProvider vtdProvider;
+        if (vtdProvider.Collect()) {
+            vtdJson = vtdProvider.GetJson();
+            AppendToLog(state->output, L"✅ 硬件配置已收集\r\n");
+        } else {
+            AppendToLog(state->output, L"❌ 硬件配置收集失败（VT-d: 驱动加载失败或硬件不支持）\r\n");
+            MessageBoxW(hwnd, L"硬件配置收集失败，请确认运行环境！", APP_TITLE, MB_OK | MB_ICONERROR);
+            return;
+        }
+    }
+
+    std::wstring jsonWide = BuildJson(g_systemInfo, backupPci, vtdJson);
 
     // Convert wide string to UTF-8
     int utf8Len = WideCharToMultiByte(CP_UTF8, 0, jsonWide.c_str(), -1, nullptr, 0, nullptr, nullptr);

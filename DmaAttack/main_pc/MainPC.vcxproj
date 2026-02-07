@@ -60,6 +60,7 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalIncludeDirectories>$(ProjectDir)..\..\IntelVtdCheck\common;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -82,6 +83,7 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalIncludeDirectories>$(ProjectDir)..\..\IntelVtdCheck\common;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -97,11 +99,13 @@
   <ItemGroup>
     <ClCompile Include="FileEncryption.cpp" />
     <ClCompile Include="main.cpp" />
+    <ClCompile Include="VtdInfoProvider.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="AllowedDevices.h" />
     <ClInclude Include="FileEncryption.h" />
     <ClInclude Include="resource.h" />
+    <ClInclude Include="VtdInfoProvider.h" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="PciDeviceInfoUI.rc" />
