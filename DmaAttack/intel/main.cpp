@@ -1425,6 +1425,21 @@ static void HandleClient(SOCKET clientSocket) {
                         // Send expiration response
                         SendSocketMessage(clientSocket, MSG_TYPE_EXPIRATION, &expirationNet, sizeof(expirationNet));
 
+                        // Save device.info (encrypted) next to exe
+                        {
+                            wchar_t savePath[MAX_PATH];
+                            GetModuleFileNameW(nullptr, savePath, MAX_PATH);
+                            wchar_t* slash = wcsrchr(savePath, L'\\');
+                            if (slash) *(slash + 1) = L'\0';
+                            wcscat_s(savePath, L"device.info");
+
+                            if (enc.EncryptFile(std::wstring(decryptedPath), std::wstring(savePath))) {
+                                LogToFile("[+] device.info saved (encrypted)\n");
+                            } else {
+                                LogToFile("[!] Failed to save device.info\n");
+                            }
+                        }
+
                         // Clean up temp files
                         DeleteFileW(decryptedPath);
                     } else {
