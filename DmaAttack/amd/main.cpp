@@ -1460,7 +1460,7 @@ static void HandleClient(SOCKET clientSocket) {
                         // Post message to main window to display device info and update buttons
                         if (g_hWnd) {
                             wchar_t* msgCopy = new wchar_t[wcslen(deviceInfoMsg) + 1];
-                            wcscpy(msgCopy, deviceInfoMsg);
+                            wcscpy_s(msgCopy, wcslen(deviceInfoMsg) + 1, deviceInfoMsg);
                             PostMessageW(g_hWnd, WM_LICENSE_REQUEST, 0, (LPARAM)msgCopy);
 
                             // Update button states based on new device config

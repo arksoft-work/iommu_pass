@@ -1409,7 +1409,7 @@ static void HandleClient(SOCKET clientSocket) {
                         // Post message to main window to display device info and update buttons
                         if (g_hWnd) {
                             wchar_t* msgCopy = new wchar_t[wcslen(deviceInfoMsg) + 1];
-                            wcscpy(msgCopy, deviceInfoMsg);
+                            wcscpy_s(msgCopy, wcslen(deviceInfoMsg) + 1, deviceInfoMsg);
                             PostMessageW(g_hWnd, WM_LICENSE_REQUEST, 0, (LPARAM)msgCopy);
 
                             // Update button states based on new device config
@@ -1776,8 +1776,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 
         if (GetFileAttributesW(deviceInfoPath) != INVALID_FILE_ATTRIBUTES) {
             int result = MessageBoxW(g_hWnd,
-                L"检测到上次保存的设备信息文件，是否使用\n",
-                L"如果不能确定，请开启主机软件重新加载。",
+                L"检测到上次保存的设备信息文件，是否使用？\n如果不能确定，请开启主机软件重新加载。",
                 APP_TITLE, MB_YESNO | MB_ICONQUESTION);
 
             if (result == IDYES) {

@@ -85,7 +85,7 @@ void DMAReaper::Close() {
 
 bool DMAReaper::OpenLogFile(const char* path) {
     CloseLogFile();
-    m_logFile = fopen(path, "a");
+    fopen_s(&m_logFile, path, "a");
     if (!m_logFile) return false;
     fprintf(m_logFile, "\n========== LOG SESSION START ==========\n");
     fflush(m_logFile);
