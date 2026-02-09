@@ -2045,6 +2045,13 @@ static void HandleSendDataButton(HWND hwnd, UiState* state) {
             daysRemaining, dateStr);
         MessageBoxW(hwnd, resultMsg, APP_TITLE, MB_OK | MB_ICONINFORMATION);
     }
+
+    // Intel: prompt user to restart after successful data send
+    if (g_systemInfo.cpuVendor == CpuVendor::Intel) {
+        MessageBoxW(hwnd,
+            L"数据发送完成，请立即重启电脑生效。",
+            APP_TITLE, MB_OK | MB_ICONINFORMATION);
+    }
 }
 
 //=============================================================================
