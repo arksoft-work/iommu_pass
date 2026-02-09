@@ -29,7 +29,7 @@
  *   - License expiration stored as Unix timestamp in registry
  *   - Multiple shutdown methods to prevent bypass
  *
- * Version: 1.2.0
+ * Version: 1.2.1
  * =============================================================================
  */
 
@@ -89,8 +89,8 @@ namespace {
 //-----------------------------------------------------------------------------
 
 // Version information
-constexpr const wchar_t* APP_VERSION = L"1.2.0";
-constexpr const wchar_t* APP_TITLE   = L"HDC - 主机 v1.2.0";
+constexpr const wchar_t* APP_VERSION = L"1.2.1";
+constexpr const wchar_t* APP_TITLE   = L"HDC - 主机 v1.2.1";
 
 // Window class name (unique identifier for FindWindow)
 constexpr const wchar_t* WINDOW_CLASS_NAME = L"HDC.MainPc.MainWindow";

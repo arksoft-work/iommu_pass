@@ -63,8 +63,8 @@
 #define OP_DIAGNOSE_FAILED  6
 #define OP_DIAGNOSE_CANCELLED 7
 
-static const wchar_t* APP_VERSION = L"1.2.0";
-static const wchar_t* APP_TITLE = L"HDC - 副机 (Intel) v1.2.0";
+static const wchar_t* APP_VERSION = L"1.2.1";
+static const wchar_t* APP_TITLE = L"HDC - 副机 (Intel) v1.2.1";
 static const wchar_t* CLASS_NAME = L"DMAReaperClass";
 
 //-----------------------------------------------------------------------------
