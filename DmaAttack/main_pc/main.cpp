@@ -1780,6 +1780,21 @@ static void HandleSendDataButton(HWND hwnd, UiState* state) {
         return;
     }
 
+    // Show prerequisite warning for Intel systems
+    if (g_systemInfo.cpuVendor == CpuVendor::Intel) {
+        int result = MessageBoxW(hwnd,
+            L"运行此操作之前，请确认满足以下条件。\n\n"
+            L"1. 此软件必须管理员权限运行。\n"
+            L"2. 请卸载ACE（必须卸载！）\n"
+            L"3. 关闭杀毒软件。（杀毒软件会阻碍运行操作）\n\n"
+            L"如果条件不满足，强烈建议点击【取消】。",
+            APP_TITLE, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON1);
+        if (result == IDCANCEL) {
+            AppendToLog(state->output, L"⚠️ 用户取消操作\r\n");
+            return;
+        }
+    }
+
     //-------------------------------------------------------------------------
     // Step 2: Get backup PCI device if selected
     //-------------------------------------------------------------------------
@@ -2062,6 +2077,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         // Collect system information (CPU, RAM, memory map)
         g_systemInfo = GetSystemInfo();
+
+        // Show prerequisite warning for Intel systems on first launch
+        if (g_systemInfo.cpuVendor == CpuVendor::Intel) {
+            int result = MessageBoxW(hwnd,
+                L"运行此软件之前，请确认满足以下条件。\n\n"
+                L"1. 此软件必须管理员权限运行。\n"
+                L"2. 请卸载ACE（必须卸载！）\n"
+                L"3. 关闭杀毒软件。（杀毒软件会阻碍运行操作）\n\n"
+                L"如果条件不满足，强烈建议点击【取消】。",
+                APP_TITLE, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON1);
+            if (result == IDCANCEL) {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                return 0;
+            }
+        }
 
         HFONT font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
 
