@@ -1,10 +1,10 @@
 #include "VtdInfoProvider.h"
+#include "resource.h"
 #include <cstdio>
 #include <cstdarg>
 #include <cstring>
 
 static const wchar_t* VTD_SERVICE_NAME = L"IntelVtdCheck";
-static const wchar_t* VTD_DRIVER_FILE  = L"IntelVtdCheck.sys";
 
 //-----------------------------------------------------------------------------
 // Helper: format append to std::string
@@ -32,36 +32,71 @@ VtdInfoProvider::~VtdInfoProvider() {
 }
 
 //-----------------------------------------------------------------------------
+// Extract Driver from Embedded Resource
+//-----------------------------------------------------------------------------
+
+bool VtdInfoProvider::ExtractDriver() {
+    HRSRC hRes = FindResourceW(nullptr, MAKEINTRESOURCEW(IDR_VTD_DRIVER), RT_RCDATA);
+    if (!hRes) return false;
+
+    HGLOBAL hGlobal = LoadResource(nullptr, hRes);
+    if (!hGlobal) return false;
+
+    LPVOID pData = LockResource(hGlobal);
+    DWORD dataSize = SizeofResource(nullptr, hRes);
+    if (!pData || dataSize == 0) return false;
+
+    // Write to temp directory
+    wchar_t tempDir[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tempDir);
+    wcscpy_s(m_driverTempPath, tempDir);
+    wcscat_s(m_driverTempPath, L"IntelVtdCheck.sys");
+
+    HANDLE hFile = CreateFileW(m_driverTempPath, GENERIC_WRITE, 0, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+
+    DWORD written = 0;
+    BOOL ok = WriteFile(hFile, pData, dataSize, &written, nullptr);
+    CloseHandle(hFile);
+
+    if (!ok || written != dataSize) {
+        DeleteFileW(m_driverTempPath);
+        m_driverTempPath[0] = L'\0';
+        return false;
+    }
+
+    return true;
+}
+
+void VtdInfoProvider::CleanupDriverFile() {
+    if (m_driverTempPath[0] != L'\0') {
+        DeleteFileW(m_driverTempPath);
+        m_driverTempPath[0] = L'\0';
+    }
+}
+
+//-----------------------------------------------------------------------------
 // Driver Loading via Service Control Manager
 //-----------------------------------------------------------------------------
 
 bool VtdInfoProvider::LoadDriver() {
-    // Build driver path: same directory as exe
-    wchar_t exePath[MAX_PATH] = {};
-    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    wchar_t* lastSlash = wcsrchr(exePath, L'\\');
-    if (lastSlash) *(lastSlash + 1) = L'\0';
-
-    wchar_t driverPath[MAX_PATH] = {};
-    wcscpy_s(driverPath, exePath);
-    wcscat_s(driverPath, VTD_DRIVER_FILE);
-
-    // Check driver file exists
-    DWORD attrs = GetFileAttributesW(driverPath);
-    if (attrs == INVALID_FILE_ATTRIBUTES) {
+    // Extract driver from embedded resource to temp dir
+    if (!ExtractDriver()) {
         return false;
     }
 
     // Open Service Control Manager
     m_scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
     if (!m_scm) {
+        CleanupDriverFile();
         return false;
     }
 
     // Try to open existing service first (may remain from previous run)
     m_service = OpenServiceW(m_scm, VTD_SERVICE_NAME, SERVICE_ALL_ACCESS);
     if (!m_service) {
-        // Create new service
+        // Create new service pointing to temp driver
         m_service = CreateServiceW(
             m_scm,
             VTD_SERVICE_NAME,
@@ -70,12 +105,13 @@ bool VtdInfoProvider::LoadDriver() {
             SERVICE_KERNEL_DRIVER,
             SERVICE_DEMAND_START,
             SERVICE_ERROR_NORMAL,
-            driverPath,
+            m_driverTempPath,
             nullptr, nullptr, nullptr, nullptr, nullptr
         );
         if (!m_service) {
             CloseServiceHandle(m_scm);
             m_scm = nullptr;
+            CleanupDriverFile();
             return false;
         }
     }
@@ -89,6 +125,7 @@ bool VtdInfoProvider::LoadDriver() {
             CloseServiceHandle(m_scm);
             m_service = nullptr;
             m_scm = nullptr;
+            CleanupDriverFile();
             return false;
         }
     }
@@ -112,6 +149,7 @@ void VtdInfoProvider::UnloadDriver() {
         CloseServiceHandle(m_scm);
         m_scm = nullptr;
     }
+    CleanupDriverFile();
 }
 
 //-----------------------------------------------------------------------------

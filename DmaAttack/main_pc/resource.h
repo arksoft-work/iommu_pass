@@ -11,3 +11,5 @@
 #define IDC_NOTE 1004
 #define IDC_CHECK_PROTECTION 1005
 
+#define IDR_VTD_DRIVER 200
+

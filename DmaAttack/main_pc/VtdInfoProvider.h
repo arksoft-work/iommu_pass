@@ -33,6 +33,8 @@ public:
     bool IsAvailable() const { return m_collected; }
 
 private:
+    bool ExtractDriver();
+    void CleanupDriverFile();
     bool LoadDriver();
     void UnloadDriver();
     bool GetDmarTable(PUCHAR* ppData, PDWORD pSize);
@@ -44,6 +46,7 @@ private:
     SC_HANDLE m_scm = nullptr;
     SC_HANDLE m_service = nullptr;
     bool m_driverLoaded = false;
+    wchar_t m_driverTempPath[MAX_PATH] = {};
 
     // Collected data
     bool m_collected = false;
