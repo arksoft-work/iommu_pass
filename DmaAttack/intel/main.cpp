@@ -1766,6 +1766,61 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     );
     SendMessage(g_hEditLog, WM_SETFONT, (WPARAM)g_hFont, TRUE);
 
+    // Check for existing device.info file from previous session
+    {
+        wchar_t deviceInfoPath[MAX_PATH];
+        GetModuleFileNameW(nullptr, deviceInfoPath, MAX_PATH);
+        wchar_t* slash = wcsrchr(deviceInfoPath, L'\\');
+        if (slash) *(slash + 1) = L'\0';
+        wcscat_s(deviceInfoPath, L"device.info");
+
+        if (GetFileAttributesW(deviceInfoPath) != INVALID_FILE_ATTRIBUTES) {
+            int result = MessageBoxW(g_hWnd,
+                L"检测到上次保存的设备信息文件，是否使用\n",
+                L"如果不能确定，请开启主机软件重新加载。",
+                APP_TITLE, MB_YESNO | MB_ICONQUESTION);
+
+            if (result == IDYES) {
+                // Decrypt and parse device.info
+                wchar_t tempDecrypted[MAX_PATH];
+                GetTempPathW(MAX_PATH, tempDecrypted);
+                wcscat_s(tempDecrypted, L"device_info_load.json");
+
+                FileEncryption enc;
+                if (enc.DecryptFile(std::wstring(deviceInfoPath), std::wstring(tempDecrypted))) {
+                    std::ifstream jsonFile(tempDecrypted);
+                    if (jsonFile.is_open()) {
+                        std::string jsonContent((std::istreambuf_iterator<char>(jsonFile)),
+                                                std::istreambuf_iterator<char>());
+                        jsonFile.close();
+
+                        g_deviceConfig = ParseDeviceConfigFromJson(jsonContent.c_str());
+
+                        if (g_deviceConfig.cpuType == CpuType::Intel) {
+                            g_deviceConfig.vtdConfig = ParseVtdConfigFromJson(jsonContent.c_str());
+                        }
+
+                        if (g_deviceConfig.valid) {
+                            wchar_t cpuTypeW[64], cpuBrandW[128];
+                            MultiByteToWideChar(CP_UTF8, 0, g_deviceConfig.cpuTypeStr, -1, cpuTypeW, 64);
+                            MultiByteToWideChar(CP_UTF8, 0, g_deviceConfig.cpuBrand, -1, cpuBrandW, 128);
+
+                            wchar_t loadMsg[256];
+                            swprintf(loadMsg, 256,
+                                L"\r\n已加载设备信息:\r\n"
+                                L"  CPU: %s - %s\r\n"
+                                L"  内存: %llu GB\r\n\r\n",
+                                cpuTypeW, cpuBrandW, g_deviceConfig.ramSizeGB);
+                            AppendLog(loadMsg);
+                            UpdateButtonStates();
+                        }
+                    }
+                    DeleteFileW(tempDecrypted);
+                }
+            }
+        }
+    }
+
     // Start socket server thread
     g_serverRunning = true;
     g_serverThread = std::thread(SocketServerThread);
