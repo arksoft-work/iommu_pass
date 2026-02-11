@@ -85,7 +85,7 @@ void DMAReaper::Close() {
 
 bool DMAReaper::OpenLogFile(const char* path) {
     CloseLogFile();
-    m_logFile = fopen(path, "a");
+    fopen_s(&m_logFile, path, "a");
     if (!m_logFile) return false;
     fprintf(m_logFile, "\n========== LOG SESSION START ==========\n");
     fflush(m_logFile);
@@ -480,9 +480,8 @@ bool DMAReaper::ValidateVtdConfig() {
     const auto& hw = m_config.vtdHw;
 
     if (!hw.loaded) {
-        LogVerbose("[!] VT-d hardware config not loaded (vtd_config.json missing?)\n");
-        LogVerbose("[!] Proceeding with hardcoded defaults (AW=2, 2MB pages)\n");
-        return true;  // Allow fallback to hardcoded values
+        LogVerbose("[-] VT-d hardware config not loaded\n");
+        return false;
     }
 
     LogVerbose("[*] Validating VT-d hardware config...\n");
@@ -590,15 +589,10 @@ bool DMAReaper::PreemptiveProtect(uint64_t rootTableBase, uint16_t deviceId) {
 
     try {
         // Validate VT-d hardware capabilities before proceeding
-        if (m_config.vtdHw.loaded) {
-            LogVerbose("[*] Step 0: Validating VT-d hardware configuration...\n");
-            if (!ValidateVtdConfig()) {
-                LogVerbose("[-] VT-d config validation failed - aborting\n");
-                return false;
-            }
-        } else {
-            LogVerbose("[!] No VT-d hardware config loaded - skipping validation\n");
-            LogVerbose("[!] Load vtd_config.json for full validation and cache invalidation\n\n");
+        LogVerbose("[*] Step 0: Validating VT-d hardware configuration...\n");
+        if (!ValidateVtdConfig()) {
+            LogVerbose("[-] VT-d config validation failed - aborting\n");
+            return false;
         }
 
         LogVerbose("[*] Step 1: Reading Root Table Entry for bus %02X...\n", bus);

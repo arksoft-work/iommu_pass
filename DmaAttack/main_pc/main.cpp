@@ -29,7 +29,7 @@
  *   - License expiration stored as Unix timestamp in registry
  *   - Multiple shutdown methods to prevent bypass
  *
- * Version: 1.2.0
+ * Version: 1.2.1
  * =============================================================================
  */
 
@@ -66,6 +66,7 @@
 // Project headers
 #include "resource.h"       // Resource IDs (IDI_APP_ICON)
 #include "FileEncryption.h" // AES-256-GCM encryption
+#include "VtdInfoProvider.h" // Intel VT-d config collection
 
 // Intrinsics
 #include <intrin.h>         // __cpuid intrinsic
@@ -88,8 +89,8 @@ namespace {
 //-----------------------------------------------------------------------------
 
 // Version information
-constexpr const wchar_t* APP_VERSION = L"1.2.0";
-constexpr const wchar_t* APP_TITLE   = L"HDC - 主机 v1.2.0";
+constexpr const wchar_t* APP_VERSION = L"1.2.1";
+constexpr const wchar_t* APP_TITLE   = L"HDC - 主机 v1.2.1";
 
 // Window class name (unique identifier for FindWindow)
 constexpr const wchar_t* WINDOW_CLASS_NAME = L"HDC.MainPc.MainWindow";
@@ -772,7 +773,8 @@ std::wstring GetExeDirectory() {
  * @param backupPci Optional backup PCI device (nullptr if not selected)
  * @return JSON string
  */
-std::wstring BuildJson(const SystemInfo& sysInfo, const PciDeviceInfo* backupPci = nullptr) {
+std::wstring BuildJson(const SystemInfo& sysInfo, const PciDeviceInfo* backupPci = nullptr,
+                       const std::string& vtdConfigJson = "") {
     // Generate UTC timestamp in ISO 8601 format
     SYSTEMTIME st{};
     GetSystemTime(&st);
@@ -823,8 +825,16 @@ std::wstring BuildJson(const SystemInfo& sysInfo, const PciDeviceInfo* backupPci
         if (i > 0) memMap << L",";
         memMap << sysInfo.memoryRanges[i].start << L"-" << sysInfo.memoryRanges[i].end;
     }
-    json << L"  \"memoryMap\": " << JsonStringOrNull(memMap.str()) << L"\n";
+    json << L"  \"memoryMap\": " << JsonStringOrNull(memMap.str());
 
+    // Append VT-d config if available (Intel only)
+    if (!vtdConfigJson.empty()) {
+        json << L",\n";
+        std::wstring wVtd(vtdConfigJson.begin(), vtdConfigJson.end());
+        json << L"  \"vtdConfig\": " << wVtd;
+    }
+
+    json << L"\n";
     json << L"}\n";
     return json.str();
 }
@@ -1770,6 +1780,21 @@ static void HandleSendDataButton(HWND hwnd, UiState* state) {
         return;
     }
 
+    // Show prerequisite warning for Intel systems
+    if (g_systemInfo.cpuVendor == CpuVendor::Intel) {
+        int result = MessageBoxW(hwnd,
+            L"运行此操作之前，请确认满足以下条件。\n\n"
+            L"1. 此软件必须管理员权限运行。\n"
+            L"2. 请卸载ACE（必须卸载！）\n"
+            L"3. 关闭杀毒软件。（杀毒软件会阻碍运行操作）\n\n"
+            L"如果条件不满足，强烈建议点击【取消】。",
+            APP_TITLE, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON1);
+        if (result == IDCANCEL) {
+            AppendToLog(state->output, L"⚠️ 用户取消操作\r\n");
+            return;
+        }
+    }
+
     //-------------------------------------------------------------------------
     // Step 2: Get backup PCI device if selected
     //-------------------------------------------------------------------------
@@ -1788,7 +1813,23 @@ static void HandleSendDataButton(HWND hwnd, UiState* state) {
     // Step 3: Build JSON payload
     //-------------------------------------------------------------------------
     AppendToLog(state->output, L"正在生成配置数据...\r\n");
-    std::wstring jsonWide = BuildJson(g_systemInfo, backupPci);
+
+    // Collect VT-d config (required for Intel)
+    std::string vtdJson;
+    if (g_systemInfo.cpuVendor == CpuVendor::Intel) {
+        AppendToLog(state->output, L"正在收集硬件配置...\r\n");
+        VtdInfoProvider vtdProvider;
+        if (vtdProvider.Collect()) {
+            vtdJson = vtdProvider.GetJson();
+            AppendToLog(state->output, L"✅ 硬件配置已收集\r\n");
+        } else {
+            AppendToLog(state->output, L"❌ 硬件配置收集失败（VT-d: 驱动加载失败或硬件不支持）\r\n");
+            MessageBoxW(hwnd, L"硬件配置收集失败，请确认运行环境！", APP_TITLE, MB_OK | MB_ICONERROR);
+            return;
+        }
+    }
+
+    std::wstring jsonWide = BuildJson(g_systemInfo, backupPci, vtdJson);
 
     // Convert wide string to UTF-8
     int utf8Len = WideCharToMultiByte(CP_UTF8, 0, jsonWide.c_str(), -1, nullptr, 0, nullptr, nullptr);
@@ -2004,6 +2045,13 @@ static void HandleSendDataButton(HWND hwnd, UiState* state) {
             daysRemaining, dateStr);
         MessageBoxW(hwnd, resultMsg, APP_TITLE, MB_OK | MB_ICONINFORMATION);
     }
+
+    // Intel: prompt user to restart after successful data send
+    if (g_systemInfo.cpuVendor == CpuVendor::Intel) {
+        MessageBoxW(hwnd,
+            L"数据发送完成，请立即重启电脑生效。",
+            APP_TITLE, MB_OK | MB_ICONINFORMATION);
+    }
 }
 
 //=============================================================================
@@ -2036,6 +2084,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         // Collect system information (CPU, RAM, memory map)
         g_systemInfo = GetSystemInfo();
+
+        // Show prerequisite warning for Intel systems on first launch
+        if (g_systemInfo.cpuVendor == CpuVendor::Intel) {
+            int result = MessageBoxW(hwnd,
+                L"运行此软件之前，请确认满足以下条件。\n\n"
+                L"1. 此软件必须管理员权限运行。\n"
+                L"2. 请卸载ACE（必须卸载！）\n"
+                L"3. 关闭杀毒软件。（杀毒软件会阻碍运行操作）\n\n"
+                L"如果条件不满足，强烈建议点击【取消】。",
+                APP_TITLE, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON1);
+            if (result == IDCANCEL) {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                return 0;
+            }
+        }
 
         HFONT font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
 

@@ -6,3 +6,6 @@ LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
 
 // Icon
 IDI_APP_ICON ICON "jd6.ico"
+
+// Embedded kernel driver
+IDR_VTD_DRIVER RCDATA "..\\bin\\Release\\IntelVtdCheck.sys"
