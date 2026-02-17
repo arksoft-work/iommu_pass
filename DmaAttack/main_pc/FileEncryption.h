@@ -12,7 +12,7 @@ class FileEncryption {
 public:
     FileEncryption();
     ~FileEncryption();
-
+ 
     // Encrypt a file and save to output path
     // Returns true on success, false on failure
     bool EncryptFile(const std::wstring& inputPath, const std::wstring& outputPath);
